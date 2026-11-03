@@ -38,8 +38,8 @@ let hashPixels (frames: Frame[]) =
     for f in frames do
         for p in f.Bitmap.Pixels do
             let v = int (p &&& 0xFFFFu) + int (p >>> 16) * 3
-            a <- (a + v) % 2147483629
-            b <- (b + a) % 2147483629
+            a <- (a + v) % 1000003
+            b <- (b + a) % 1000003
     sprintf "%08x%08x" a b
 
 let options = { DecodeOptions.Default with Animate = true; ApplyOrientation = false; Premultiply = false }
