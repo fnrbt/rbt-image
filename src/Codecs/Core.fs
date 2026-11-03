@@ -45,7 +45,13 @@ module Codec =
 #if !FABLE_COMPILER
         | :? OutOfMemoryException -> Error (LimitExceeded "out of memory")
         | :? InsufficientExecutionStackException -> Error (LimitExceeded "stack")
-        | ex -> Error (InternalError (ex.GetType().Name + ": " + ex.Message))
+        | ex ->
+            // The innermost frame tells which codec line failed (fuzzing, bug reports).
+            let at =
+                match ex.StackTrace with
+                | null -> ""
+                | st -> (st.Split('\n').[0]).Trim()
+            Error (InternalError (ex.GetType().Name + ": " + ex.Message + " " + at))
 #else
         | ex -> Error (InternalError ex.Message)
 #endif

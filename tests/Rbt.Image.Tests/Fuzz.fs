@@ -64,7 +64,7 @@ let private fixPngCrcs (d: byte[]) =
     let mutable p = 8
     while p + 12 <= d.Length do
         let len = (int d.[p] <<< 24) ||| (int d.[p + 1] <<< 16) ||| (int d.[p + 2] <<< 8) ||| int d.[p + 3]
-        if len < 0 || p + 12 + len > d.Length then p <- d.Length
+        if len < 0 || int64 p + 12L + int64 len > int64 d.Length then p <- d.Length
         else
             let c = crc32 d (p + 4) (len + 4)
             let q = p + 8 + len
