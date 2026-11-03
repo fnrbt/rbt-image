@@ -94,9 +94,16 @@ type DecodeContext(options: DecodeOptions) =
         if px > 0x1FFF_FFFFL then fail (LimitExceeded(sprintf "%dx%d is too large to address" width height))
 
     /// Allocate an array of `count` elements of `elementSize` bytes, within budget.
-    member this.Alloc<'T>(count: int64, elementSize: int) : 'T[] =
+    /// Check `count` and reserve its bytes; raises LimitExceeded.
+    member this.ReserveArray(count: int64, elementSize: int) =
         if count < 0L || count > 0x7FFFFFC7L then fail (LimitExceeded(sprintf "array of %d elements" count))
         this.Reserve(count * int64 elementSize)
+
+    // Inline so that Fable sees the element type at each call site and allocates a typed
+    // array (Uint8Array, Uint32Array, ...). A generic Array.zeroCreate<'T> compiles to a
+    // plain JS Array of nulls, on which byte arithmetic does not wrap.
+    member inline this.Alloc<'T>(count: int64, elementSize: int) : 'T[] =
+        this.ReserveArray(count, elementSize)
         Array.zeroCreate<'T> (int count)
 
     member this.AllocBytes(count: int64) : byte[] = this.Alloc<byte>(count, 1)

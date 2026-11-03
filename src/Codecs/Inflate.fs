@@ -103,7 +103,9 @@ module Inflate =
     let private readDynamic (s: State) =
         let hlit = take s 5 + 257
         let hdist = take s 5 + 1
-        let hclen = take s 4 + 4
+        // Mutable: Fable inlines a single-use immutable binding, which would put the
+        // bit read into the loop bound below and repeat it on every iteration.
+        let mutable hclen = take s 4 + 4
         if hlit > 286 || hdist > 30 then invalid "inflate: bad code counts"
         let clLens = Array.zeroCreate 19
         for i in 0 .. hclen - 1 do
