@@ -20,6 +20,8 @@ type Rule =
     | MustFail
     /// Compare with another reference image (path relative to tests/corpus).
     | AltRef of string
+    /// Another reference image, every channel within N.
+    | AltRefTol of int * string
     /// GIF test suite: frames, delays and loop count from the .conf file.
     | GifSuite
     /// Only robustness: no InternalError; the outcome is reported.
@@ -41,10 +43,10 @@ let defaultRule (rel: string) : Rule =
     elif r.StartsWith "bmp/bmpsuite/ref/" then Skip
     elif r.StartsWith "bmp/bmpsuite/g/" then Exact
     elif r.StartsWith "bmp/bmpsuite/" then NoCrash
+    elif r.EndsWith ".expected.png" then Skip
     elif r.StartsWith "ico/" then
         let expected = Path.ChangeExtension(r, null) + ".expected.png"
         AltRef expected
-    elif r.EndsWith ".expected.png" then Skip
     elif ext = ".jpg" || ext = ".jpeg" then Tolerance 1
     elif ext = ".ico" || ext = ".cur" then NoCrash
     else Exact
@@ -58,6 +60,11 @@ let private parseRule (s: string) =
     | "gifsuite" -> GifSuite
     | t when t.StartsWith "tol:" -> Tolerance(int (t.Substring 4))
     | t when t.StartsWith "ref:" -> AltRef(t.Substring 4)
+    | t when t.StartsWith "reftol:" ->
+        // reftol:N:<path>
+        let rest = t.Substring 7
+        let i = rest.IndexOf ':'
+        AltRefTol(int (rest.Substring(0, i)), rest.Substring(i + 1))
     | t -> failwithf "unknown rule %s" t
 
 /// tests/conformance-overrides.tsv: rel<TAB>rule<TAB>explanation
@@ -201,17 +208,31 @@ let checkFile (corpus: string) (cache: string) (overrides: Map<string, Rule * st
         | Ok _ -> result Fail "decoded a file that must fail"
         | Error e -> result Pass (sprintf "%A" e)
     | GifSuite -> let o, d = gifSuite corpus cache rel decoded in result o d
-    | Exact | Tolerance _ | AltRef _ ->
-        let tol = match rule with Tolerance t -> t | _ -> 0
-        let refRel = match rule with AltRef r -> r | _ -> rel
+    | Exact | Tolerance _ | AltRef _ | AltRefTol _ ->
+        let tol = match rule with Tolerance t | AltRefTol(t, _) -> t | _ -> 0
+        let refRel = match rule with AltRef r | AltRefTol(_, r) -> r | _ -> rel
         let rp = Rimg.refPath cache refRel
         let ep = Rimg.errPath cache refRel
-        if File.Exists rp then
+        // <name>.frames.rimg next to the file: every expected frame, delay and the loop
+        // count (generated with the file; used where stb_image shows only part of it).
+        let framesFile = Path.Combine(corpus, Path.ChangeExtension(rel, ".frames.rimg"))
+        if (match rule with AltRef _ | AltRefTol _ -> false | _ -> true) && File.Exists framesFile then
+            match decoded with
+            | Error e -> result Fail (sprintf "decode failed (%A); expected frames in %s" e (Path.GetFileName framesFile))
+            | Ok img ->
+                let expected = Rimg.read framesFile
+                let o, d = compareFrames tol img expected true
+                let delays = img.Frames |> Array.map (fun f -> f.DelayMs) |> List.ofArray
+                let refDelays = expected.Frames |> List.map fst
+                if o = Pass && delays <> refDelays then result Fail (sprintf "%s delays %A, expected %A" d delays refDelays)
+                elif o = Pass && img.LoopCount <> expected.Loop then result Fail (sprintf "%s loop %d, expected %d" d img.LoopCount expected.Loop)
+                else result o (d + " (frames file)" + sprintf " %.1fms" ms)
+        elif File.Exists rp then
             match decoded with
             | Error e -> result Fail (sprintf "decode failed (%A); the reference decodes it" e)
             | Ok img ->
                 // stb_image returns only the default image of an APNG: compare frame 0.
-                let allFrames = (match rule with AltRef _ -> false | _ -> true) && not (rel.EndsWith ".png" || rel.EndsWith ".apng")
+                let allFrames = (match rule with AltRef _ | AltRefTol _ -> false | _ -> true) && not (rel.EndsWith ".png" || rel.EndsWith ".apng")
                 let o, d = compareFrames tol img (Rimg.read rp) allFrames
                 result o (d + sprintf " %.1fms" ms)
         elif File.Exists ep then
