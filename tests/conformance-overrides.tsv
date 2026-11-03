@@ -63,8 +63,9 @@ bmp/bmpsuite/q/pal8os2v2-16.bmp	ref:bmp/bmpsuite/ref/pal8.png	stb_image has no O
 bmp/bmpsuite/q/pal8offs.bmp	ref:bmp/bmpsuite/ref/pal8.png	stb_image rejects the gap after the palette; bmpsuite's reference
 bmp/bmpsuite/q/pal8oversizepal.bmp	ref:bmp/bmpsuite/ref/pal8.png	stb_image rejects 300 palette entries; bmpsuite's reference
 bmp/bmpsuite/q/rgb24largepal.bmp	ref:bmp/bmpsuite/ref/rgb24.png	stb_image rejects the large gap; bmpsuite's reference
-png/edge/idat-crc-error.png	fail	CRC error in IDAT: libpng (browsers) reject the file; stb_image does not check CRCs
+png/edge/idat-crc-error.png	exact	IDAT CRC error: decoded as Chromium and stb_image do (the zlib data is intact)
 gif/suite/gif87a-animation.gif	nocrash	the file is GIF89a (despite its name) and has the structure of images-overlap.gif (full-canvas images, no extensions), for which the suite expects one combined frame; it marks this one force-animation (4 frames). One rule cannot give both; we follow images-overlap and decode one frame
 gif/edge/truncated-second-frame.gif	nocrash	cut inside the second frame's LZW data: we keep the decoded part of the frame (browsers); stb_image reads zero bytes past the end and keeps decoding garbage codes
 bmp/edge/truncated-rows.bmp	nocrash	rows missing at the end: we leave them transparent with Partial = true (browsers); stb_image reads zeros past the end (opaque black)
 bmp/edge/header-only.bmp	nocrash	no pixel data: transparent with Partial = true (browsers); stb_image reads zeros (opaque black)
+png/pngsuite/xcsn0g01.png	exact	PngSuite marks a bad IDAT CRC as an error; Chromium and stb_image decode it (the zlib data is intact), so we do too. A bad IHDR CRC (xhdn0g08) still fails.

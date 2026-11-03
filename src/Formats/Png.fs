@@ -5,9 +5,11 @@
 /// entries). gAMA, iCCP, sRGB, cHRM and sBIT are ignored, as stb_image ignores them (and
 /// as browsers do for the common sRGB case), so colour is the stored values.
 ///
-/// CRCs are checked for the chunks whose corruption makes the image wrong (IHDR, PLTE,
-/// IDAT, IEND and the APNG chunks acTL, fcTL, fdAT): a mismatch fails the decode, as libpng
-/// does. Ancillary chunks are not checked. The zlib Adler-32 is not checked.
+/// CRCs are checked for the header and control chunks (IHDR, PLTE, IEND and the APNG
+/// chunks acTL, fcTL): a mismatch fails the decode. Image data (IDAT, fdAT) CRCs are not
+/// checked, as in Chromium and stb_image: the zlib stream guards those bytes, and real
+/// pages carry PNGs whose IDAT CRC was mangled in transit. Ancillary chunks are not
+/// checked. The zlib Adler-32 is not checked.
 ///
 /// A truncated or corrupt image stream gives the rows decoded so far (interlaced: the
 /// pixels of the passes decoded so far) with Partial = true; the rest is transparent.
@@ -193,7 +195,7 @@ let private parse (data: byte[]) (full: bool) : Parsed =
         let complete = n - start >= len && n - start - len >= 4
         let critical = typ &&& 0x20000000u = 0u
         pos <- start + len + 4
-        if complete && (critical || typ = tACTL || typ = tFCTL || typ = tFDAT) then
+        if complete && typ <> tIDAT && (critical || typ = tACTL || typ = tFCTL) then
             let crc = Crc32.compute data (start - 4) (len + 4)
             if crc <> Bytes.u32be data (start + len) then
                 let name = sprintf "%c%c%c%c" (char (typ >>> 24)) (char ((typ >>> 16) &&& 0xFFu)) (char ((typ >>> 8) &&& 0xFFu)) (char (typ &&& 0xFFu))
