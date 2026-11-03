@@ -37,6 +37,16 @@ let main argv =
     | "bench" :: rest ->
         let dirs = rest |> List.filter (fun a -> not (a.StartsWith "--"))
         Bench.run (repoRoot ()) dirs (flag "--scalar-too")
+    | "jpeg-stream" :: outDir :: files ->
+        // JPEG components as decodeStream returns them (for comparison with libjpeg-turbo).
+        for f in files do
+            let data = File.ReadAllBytes f
+            match Codec.run (fun () -> Formats.Jpeg.decodeStream data 0 data.Length (DecodeContext()) None) with
+            | Ok c ->
+                File.WriteAllBytes(Path.Combine(outDir, Path.GetFileName f + ".raw"), c.Data)
+                printfn "%s %d %d %d %b" (Path.GetFileName f) c.Width c.Height c.Components c.Partial
+            | Error e -> printfn "%s error %A" (Path.GetFileName f) e
+        0
     | "decode" :: file :: _ ->
         let data = File.ReadAllBytes file
         printfn "probe: %A" (ImageDecoder.Probe data)
