@@ -22,6 +22,7 @@
     <Compile Include="Formats/Png.fs" />
     <Compile Include="Formats/Gif.fs" />
     <Compile Include="Formats/Bmp.fs" />
+    <Compile Include="Codecs/Idct.fs" />
     <Compile Include="Formats/Jpeg.fs" />
     <Compile Include="Formats/Vp8l.fs" />
     <Compile Include="Formats/Vp8.fs" />

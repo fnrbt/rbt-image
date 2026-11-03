@@ -93,16 +93,30 @@ type DecodeContext(options: DecodeOptions) =
             fail (LimitExceeded(sprintf "%dx%d exceeds the %d pixel limit" width height options.Limits.MaxPixels))
         if px > 0x1FFF_FFFFL then fail (LimitExceeded(sprintf "%dx%d is too large to address" width height))
 
-    /// Allocate an array of `count` elements of `elementSize` bytes, within budget.
-    member this.Alloc<'T>(count: int64, elementSize: int) : 'T[] =
+    /// Check an element count and account for `count * elementSize` bytes.
+    member this.ReserveArray(count: int64, elementSize: int) =
         if count < 0L || count > 0x7FFFFFC7L then fail (LimitExceeded(sprintf "array of %d elements" count))
         this.Reserve(count * int64 elementSize)
+
+    /// Allocate an array of `count` elements of `elementSize` bytes, within budget. Inline so
+    /// that Fable sees the element type (a non-inline generic zeroCreate gives an untyped
+    /// array of nulls under Fable).
+    member inline this.Alloc<'T>(count: int64, elementSize: int) : 'T[] =
+        this.ReserveArray(count, elementSize)
         Array.zeroCreate<'T> (int count)
 
-    member this.AllocBytes(count: int64) : byte[] = this.Alloc<byte>(count, 1)
-    member this.AllocPixels(count: int64) : uint32[] = this.Alloc<uint32>(count, 4)
-    member this.AllocInt16(count: int64) : int16[] = this.Alloc<int16>(count, 2)
-    member this.AllocInt32(count: int64) : int32[] = this.Alloc<int32>(count, 4)
+    member this.AllocBytes(count: int64) : byte[] =
+        this.ReserveArray(count, 1)
+        Array.zeroCreate<byte> (int count)
+    member this.AllocPixels(count: int64) : uint32[] =
+        this.ReserveArray(count, 4)
+        Array.zeroCreate<uint32> (int count)
+    member this.AllocInt16(count: int64) : int16[] =
+        this.ReserveArray(count, 2)
+        Array.zeroCreate<int16> (int count)
+    member this.AllocInt32(count: int64) : int32[] =
+        this.ReserveArray(count, 4)
+        Array.zeroCreate<int32> (int count)
 
     /// Frames still allowed (Animate=false means 1).
     member _.FrameBudget = if options.Animate then max 1 options.Limits.MaxFrames else 1

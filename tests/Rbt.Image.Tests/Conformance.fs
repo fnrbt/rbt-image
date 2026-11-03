@@ -22,6 +22,13 @@ type Rule =
     | AltRef of string
     /// GIF test suite: frames, delays and loop count from the .conf file.
     | GifSuite
+    /// JPEG: identical to libjpeg-turbo (tests/.cache/refout-ljt, the decoder browsers use),
+    /// and within 3 of stb_image (refout), whose IDCT, upsampling and colour rounding differ.
+    /// Without a libjpeg-turbo reference: within 3 of stb_image.
+    | JpegRef
+    /// JPEG, damaged files: identical to libjpeg-turbo; stb_image (whose recovery differs) is
+    /// only reported.
+    | JpegLjt
     /// Only robustness: no InternalError; the outcome is reported.
     | NoCrash
     | Skip
@@ -45,7 +52,7 @@ let defaultRule (rel: string) : Rule =
         let expected = Path.ChangeExtension(r, null) + ".expected.png"
         AltRef expected
     elif r.EndsWith ".expected.png" then Skip
-    elif ext = ".jpg" || ext = ".jpeg" then Tolerance 1
+    elif ext = ".jpg" || ext = ".jpeg" then JpegRef
     elif ext = ".ico" || ext = ".cur" then NoCrash
     else Exact
 
@@ -54,6 +61,8 @@ let private parseRule (s: string) =
     | "exact" -> Exact
     | "fail" -> MustFail
     | "nocrash" -> NoCrash
+    | "jpeg" -> JpegRef
+    | "ljt" -> JpegLjt
     | "skip" -> Skip
     | "gifsuite" -> GifSuite
     | t when t.StartsWith "tol:" -> Tolerance(int (t.Substring 4))
@@ -201,6 +210,35 @@ let checkFile (corpus: string) (cache: string) (overrides: Map<string, Rule * st
         | Ok _ -> result Fail "decoded a file that must fail"
         | Error e -> result Pass (sprintf "%A" e)
     | GifSuite -> let o, d = gifSuite corpus cache rel decoded in result o d
+    | JpegRef | JpegLjt ->
+        let ljtCache = Path.Combine(Path.GetDirectoryName(cache: string), "refout-ljt")
+        let lp, le = Rimg.refPath ljtCache rel, Rimg.errPath ljtCache rel
+        let sp = Rimg.refPath cache rel
+        match decoded with
+        | Error (UnsupportedFeature _ as e) when File.Exists(Rimg.errPath cache rel) ->
+            result Pass (sprintf "unsupported, as stb_image: %A" e)
+        | Error e ->
+            if File.Exists lp then result Fail (sprintf "decode failed (%A); libjpeg-turbo decodes it" e)
+            elif File.Exists sp then result Fail (sprintf "decode failed (%A); stb_image decodes it" e)
+            elif File.Exists le || File.Exists(Rimg.errPath cache rel) then result Pass (sprintf "all fail: %A" e)
+            else result Fail "no reference output (run tools/conformance.sh)"
+        | Ok img ->
+            let stb =
+                if File.Exists sp then Some (compareFrames 3 img (Rimg.read sp) true) else None
+            let stbText =
+                match stb with
+                | Some (o, d) -> sprintf "stb %s" (d.Replace("frames=1 ", "")) + (if o = Fail then " (over 3)" else "")
+                | None -> "stb fails"
+            let stbOk = rule = JpegLjt || (match stb with Some (Fail, _) -> false | _ -> true)
+            if File.Exists lp then
+                let o, d = compareFrames 0 img (Rimg.read lp) true
+                let ok = o = Pass && stbOk
+                result (if ok then Pass else Fail) (sprintf "ljt %s; %s %.1fms" (if o = Pass then "exact" else d) stbText ms)
+            else
+                let why = if File.Exists le then "libjpeg-turbo fails" else "no libjpeg-turbo reference"
+                match stb with
+                | Some (o, _) -> result o (sprintf "%s; %s %.1fms" why stbText ms)
+                | None -> result Info (sprintf "decoded %dx%d where the references fail (%s)" img.Frames.[0].Bitmap.Width img.Frames.[0].Bitmap.Height why)
     | Exact | Tolerance _ | AltRef _ ->
         let tol = match rule with Tolerance t -> t | _ -> 0
         let refRel = match rule with AltRef r -> r | _ -> rel
