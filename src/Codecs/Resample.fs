@@ -23,12 +23,14 @@ module Resample =
     /// weights (exact area coverage, summing to 1) starting at Offsets.[i].
     type private AxisMap = { Start: int[]; Count: int[]; Offsets: int[]; Weights: float[] }
 
-    let private axisMap (src: int) (dst: int) : AxisMap =
+    let private axisMap (ctx: DecodeContext) (src: int) (dst: int) : AxisMap =
         let scale = float src / float dst
         let start = Array.zeroCreate dst
         let count = Array.zeroCreate dst
         let offsets = Array.zeroCreate dst
-        let weights = ResizeArray<float>()
+        // Count the weights first: one array of the exact size, within the budget (an
+        // axis of millions of source pixels would otherwise grow a list outside it).
+        let mutable total = 0
         for i in 0 .. dst - 1 do
             let x0 = float i * scale
             let x1 = min (float src) (float (i + 1) * scale)
@@ -36,12 +38,18 @@ module Resample =
             let e = min src (int (ceil x1))
             start.[i] <- s
             count.[i] <- e - s
-            offsets.[i] <- weights.Count
-            for j in s .. e - 1 do
+            offsets.[i] <- total
+            total <- total + (e - s)
+        let weights = ctx.Alloc<float>(int64 total, 8)
+        for i in 0 .. dst - 1 do
+            let x0 = float i * scale
+            let x1 = min (float src) (float (i + 1) * scale)
+            for k in 0 .. count.[i] - 1 do
+                let j = start.[i] + k
                 let lo = max x0 (float j)
                 let hi = min x1 (float (j + 1))
-                weights.Add((hi - lo) / (x1 - x0))
-        { Start = start; Count = count; Offsets = offsets; Weights = weights.ToArray() }
+                weights.[offsets.[i] + k] <- (hi - lo) / (x1 - x0)
+        { Start = start; Count = count; Offsets = offsets; Weights = weights }
 
     /// Area-averaging (box filter with fractional coverage) downscale of premultiplied
     /// 0xAARRGGBB pixels, stride = width. dstW <= srcW and dstH <= srcH; returns src
@@ -50,8 +58,8 @@ module Resample =
         if dstW = srcW && dstH = srcH then src
         else
         if dstW > srcW || dstH > srcH || dstW <= 0 || dstH <= 0 then invalid "downscale cannot enlarge"
-        let xm = axisMap srcW dstW
-        let ym = axisMap srcH dstH
+        let xm = axisMap ctx srcW dstW
+        let ym = axisMap ctx srcH dstH
         let dst = ctx.AllocPixels(int64 dstW * int64 dstH)
         let row = Array.zeroCreate<float> (dstW * 4)
         let acc = Array.zeroCreate<float> (dstW * 4)

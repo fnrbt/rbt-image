@@ -216,7 +216,7 @@ let decodeDib (ctx: DecodeContext) (data: byte[]) (h: DibHeader) (height: int) (
     | 4 -> unsupported "bmp: embedded JPEG"
     | 100 -> unsupported "bmp: OS/2 Huffman 1D"
     | 101 -> unsupported "bmp: OS/2 RLE24"
-    | c when c > 6 -> unsupported (sprintf "bmp: compression %d" c)
+    | c when c > 6 || c < 0 -> unsupported (sprintf "bmp: compression %d" c)
     | _ -> ()
     let validBpp =
         match h.Compression with
@@ -224,9 +224,12 @@ let decodeDib (ctx: DecodeContext) (data: byte[]) (h: DibHeader) (height: int) (
         | 1 -> bpp = 8
         | 2 -> bpp = 4
         | 3 | 6 -> bpp = 16 || bpp = 32
-        | _ -> true
+        | _ -> false
     if not validBpp then
         if bpp = 64 then unsupported "bmp: 64-bit pixels" else invalid (sprintf "bmp: bad bit count %d for compression %d" bpp h.Compression)
+    // No pixel data at all: nothing to show (checked before the canvas is allocated).
+    let stride64 = (int64 w * int64 bpp + 31L) / 32L * 4L
+    if pixelPos >= fileEnd || (h.Compression <> 1 && h.Compression <> 2 && int64 (fileEnd - pixelPos) < stride64) then truncated ()
     let px = ctx.AllocPixels(int64 w * int64 height)
     let palette = readPalette data h (if ico then fileEnd else pixelPos)
     let palN = palette.Length
@@ -245,7 +248,6 @@ let decodeDib (ctx: DecodeContext) (data: byte[]) (h: DibHeader) (height: int) (
                 px.[d + x] <- if v < 0 then 0u else pal v
         { Pixels = px; Width = w; Height = height; HasAlpha = true; AlphaAllZero = false; Partial = not complete }
     | _ ->
-    let stride64 = (int64 w * int64 bpp + 31L) / 32L * 4L
     if stride64 > 0x7FFFFFFFL then fail (LimitExceeded "bmp: row too large")
     let stride = int stride64
     let avail = int64 (fileEnd - pixelPos)

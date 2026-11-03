@@ -196,7 +196,7 @@ let private parse (data: byte[]) (full: bool) : Parsed =
         if complete && (critical || typ = tACTL || typ = tFCTL || typ = tFDAT) then
             let crc = Crc32.compute data (start - 4) (len + 4)
             if crc <> Bytes.u32be data (start + len) then
-                let name = System.String [| char (typ >>> 24); char ((typ >>> 16) &&& 0xFFu); char ((typ >>> 8) &&& 0xFFu); char (typ &&& 0xFFu) |]
+                let name = sprintf "%c%c%c%c" (char (typ >>> 24)) (char ((typ >>> 16) &&& 0xFFu)) (char ((typ >>> 8) &&& 0xFFu)) (char (typ &&& 0xFFu))
                 invalid (sprintf "png: CRC error in %s" name)
         if first then
             if typ <> tIHDR then invalid "png: first chunk is not IHDR"
@@ -394,11 +394,14 @@ let private decodeImage (ctx: DecodeContext) (data: byte[]) (p: Parsed) (lut: ui
         if pw > 0 && ph > 0 then
             total <- total + int64 ph * (int64 (Unpack.rowBytes pw hd.Channels hd.Depth) + 1L)
     if total > 0x7FFFFFC7L then fail (LimitExceeded "png: image data too large")
-    let raw = ctx.AllocBytes total
-    // The zlib stream: one piece in place, several concatenated.
     let mutable inLen = 0L
     for (_, l) in pieces do
         inLen <- inLen + int64 l
+    // Deflate expands at most 1032:1, so a short stream cannot fill a huge image: the raw
+    // buffer is no larger than the stream can produce (the rest stays undecoded).
+    let cap = min total (inLen * 1032L + 65536L)
+    let raw = ctx.AllocBytes cap
+    // The zlib stream: one piece in place, several concatenated.
     if inLen > 0x7FFFFFC7L then fail (LimitExceeded "png: too much image data")
     let src, srcOff, srcLen =
         if pieces.Count = 1 then data, fst pieces.[0], snd pieces.[0]
@@ -409,7 +412,7 @@ let private decodeImage (ctx: DecodeContext) (data: byte[]) (p: Parsed) (lut: ui
                 System.Array.Copy(data, o, buf, q, l)
                 q <- q + l
             buf, 0, int inLen
-    let res = Inflate.into true src srcOff srcLen raw 0 (int total)
+    let res = Inflate.into true src srcOff srcLen raw 0 (int cap)
     if pieces.Count > 1 then ctx.Release inLen
     let got = res.Length
     let px = ctx.AllocPixels(int64 w * int64 h)
@@ -441,6 +444,7 @@ let private decodeImage (ctx: DecodeContext) (data: byte[]) (p: Parsed) (lut: ui
     // Partial when rows are missing; nothing at all decoded is a failure.
     if rowsDone = 0 then
         if p.TruncatedFile || not res.Complete then truncated () else invalid "png: no image data"
+    ctx.Release cap
     px, not allRows
 
 let private hasAlphaOf (p: Parsed) = p.Header.Color = 4 || p.Header.Color = 6 || p.HasTrns

@@ -149,10 +149,12 @@ let decode (data: byte[]) (ctx: DecodeContext) : RawImage =
     let mutable firstError = None
     let mutable i = 0
     while result.IsNone && i < order.Length do
+        let before = ctx.Allocated
         try result <- Some (decodeEntry data ctx order.[i])
-        with
-        | DecodeFailure (LimitExceeded _ as e) -> raise (DecodeFailure e)
-        | DecodeFailure e -> if firstError.IsNone then firstError <- Some e
+        with DecodeFailure e ->
+            // The failed entry's buffers are garbage: give their budget back.
+            ctx.Release(ctx.Allocated - before)
+            if firstError.IsNone then firstError <- Some e
         i <- i + 1
     match result, firstError with
     | Some r, _ -> r

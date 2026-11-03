@@ -276,8 +276,13 @@ let decode (data: byte[]) (ctx: DecodeContext) : RawImage =
                     System.Array.Copy(canvas, c, canvas.Length)
                     c
                 else [||]
-            let px = int64 fw * int64 fh
+            let fullPx = int64 fw * int64 fh
             let mutable decodedCount = 0
+            // LZW output is bounded by its codes: n codes give at most n (n + 1) / 2 bytes
+            // (each string is at most one longer than the previous one). A huge frame
+            // rectangle with little data allocates only what the data can fill.
+            let codes = int64 total * 8L / int64 (max 2 (minCode + 1)) + 1L
+            let px = min fullPx (codes * (codes + 1L) / 2L)
             if px > 0L then
                 if px > ctx.Limits.MaxPixels then fail (LimitExceeded "gif: frame too large")
                 let src =
@@ -295,22 +300,23 @@ let decode (data: byte[]) (ctx: DecodeContext) : RawImage =
                     if minCode < 1 || minCode > 11 then { Length = 0; Complete = false }
                     else Lzw.into (LzwVariant.Gif minCode) src srcOff total indices 0 (int px)
                 decodedCount <- res.Length
-                // Draw.
+                // Draw the decoded rows (k * fw < decodedCount, so no overflow).
                 let rows = if flags &&& 0x40 <> 0 then interlaceRows fh else Array.init fh id
                 let transparent = gce.Transparent
                 let palN = palette.Length
                 let x0 = max 0 (-fx)
                 let x1 = min fw (cw - fx)
-                for k in 0 .. fh - 1 do
+                let rowsDecoded = if decodedCount = 0 then 0 else min fh ((decodedCount - 1) / fw + 1)
+                for k in 0 .. rowsDecoded - 1 do
                     let y = fy + rows.[k]
                     let rowStart = k * fw
-                    if y < ch && rowStart < decodedCount then
+                    if y < ch then
                         let lim = min x1 (decodedCount - rowStart)
                         let dst = y * cw + fx
                         for x in x0 .. lim - 1 do
                             let ix = int indices.[rowStart + x]
                             if ix <> transparent && ix < palN then canvas.[dst + x] <- palette.[ix]
-                if decodedCount < int px then alpha <- true
+                if int64 decodedCount < fullPx then alpha <- true
                 ctx.Release px
                 if pieces.Count > 1 then ctx.Release(int64 total)
             if gce.Transparent >= 0 || fx > 0 || fy > 0 || fx + fw < cw || fy + fh < ch || palette.Length = 0 then alpha <- true
