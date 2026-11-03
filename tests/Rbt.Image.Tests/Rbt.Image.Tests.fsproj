@@ -14,6 +14,7 @@
     <Compile Include="Conformance.fs" />
     <Compile Include="Fuzz.fs" />
     <Compile Include="Bench.fs" />
+    <Compile Include="JpegChecks.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 </Project>

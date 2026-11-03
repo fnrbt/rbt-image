@@ -37,11 +37,23 @@ let main argv =
     | "bench" :: rest ->
         let dirs = rest |> List.filter (fun a -> not (a.StartsWith "--"))
         Bench.run (repoRoot ()) dirs (flag "--scalar-too")
-    | "jpeg-stream" :: outDir :: files ->
+    | "jpeg-orientation" :: _ -> JpegChecks.orientation (repoRoot ())
+    | "jpeg-scaled" :: files -> JpegChecks.scaled files
+    | "jpeg-stream" :: outDir :: rest ->
         // JPEG components as decodeStream returns them (for comparison with libjpeg-turbo).
+        // --scale n: DCT scaling to n/8 (bound = ceil(size * n / 8)).
+        let scale = value "--scale" |> Option.map int
+        let files = rest |> List.filter (fun a -> a.EndsWith ".jpg" || a.EndsWith ".jpeg")
         for f in files do
             let data = File.ReadAllBytes f
-            match Codec.run (fun () -> Formats.Jpeg.decodeStream data 0 data.Length (DecodeContext()) None) with
+            let ctx =
+                match scale, Codec.run (fun () -> Formats.Jpeg.probe data) with
+                | Some n, Ok info ->
+                    DecodeContext({ DecodeOptions.Default with
+                                        MaxWidth = (info.Width * n + 7) / 8; MaxHeight = (info.Height * n + 7) / 8
+                                        ApplyOrientation = false })
+                | _ -> DecodeContext()
+            match Codec.run (fun () -> Formats.Jpeg.decodeStream data 0 data.Length ctx None) with
             | Ok c ->
                 File.WriteAllBytes(Path.Combine(outDir, Path.GetFileName f + ".raw"), c.Data)
                 printfn "%s %d %d %d %b" (Path.GetFileName f) c.Width c.Height c.Components c.Partial
