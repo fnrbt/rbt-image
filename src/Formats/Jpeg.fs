@@ -537,18 +537,34 @@ let private idctToPlane (s: Scratch) (c: Comp) (bx: int) (by: int) (acNonZero: b
     let plane = c.Plane
     let blk = s.Block
     if bs = 8 then
-        if acNonZero then Idct.islow blk s.Ws plane off c.Stride
+        if acNonZero then
+#if !FABLE_COMPILER
+            if IdctFast.supported && Simd.enabled () then IdctFast.islow blk plane off c.Stride else
+#endif
+                Idct.islow blk s.Ws plane off c.Stride
         else
             let v = Idct.dcValue blk.[0]
-            for r in 0 .. 7 do
-                Array.fill plane (off + r * c.Stride) 8 v
+            let stride = c.Stride
+            let mutable o = off
+            for _ in 0 .. 7 do
+                plane.[o] <- v
+                plane.[o + 1] <- v
+                plane.[o + 2] <- v
+                plane.[o + 3] <- v
+                plane.[o + 4] <- v
+                plane.[o + 5] <- v
+                plane.[o + 6] <- v
+                plane.[o + 7] <- v
+                o <- o + stride
     elif bs = 1 then plane.[off] <- Idct.idct1Value blk.[0]
     elif acNonZero then
         if bs = 4 then Idct.idct4 blk s.Ws plane off c.Stride else Idct.idct2 blk s.Ws plane off c.Stride
     else
         let v = Idct.dcValue blk.[0]
         for r in 0 .. bs - 1 do
-            Array.fill plane (off + r * c.Stride) bs v
+            let o = off + r * c.Stride
+            for j in 0 .. bs - 1 do
+                plane.[o + j] <- v
 
 /// Baseline block: decode, dequantize, IDCT into the plane.
 let private decodeBaseline (e: Reader) (s: Scratch) (c: Comp) (bx: int) (by: int) =
@@ -1080,7 +1096,12 @@ let private emitRows (st: State) (emit: int -> byte[][] -> int[] -> unit) =
                 let mutable inv = int plane.[i0]
                 tmp.[0] <- byte inv
                 tmp.[1] <- byte ((inv * 3 + int plane.[i0 + 1] + 2) >>> 2)
-                for x in 1 .. cw - 2 do
+                let x0 =
+#if !FABLE_COMPILER
+                    if UpsampleFast.supported && Simd.enabled () then UpsampleFast.h2v1 plane i0 cw tmp else
+#endif
+                        1
+                for x in x0 .. cw - 2 do
                     let v = int plane.[i0 + x] * 3
                     tmp.[2 * x] <- byte ((v + int plane.[i0 + x - 1] + 1) >>> 2)
                     tmp.[2 * x + 1] <- byte ((v + int plane.[i0 + x + 1] + 2) >>> 2)
@@ -1113,7 +1134,15 @@ let private emitRows (st: State) (emit: int -> byte[][] -> int[] -> unit) =
                 tmp.[1] <- byte ((this * 3 + next + 7) >>> 4)
                 let mutable last = this
                 this <- next
-                for x in 1 .. cw - 2 do
+                let x0 =
+#if !FABLE_COMPILER
+                    if UpsampleFast.supported && Simd.enabled () then UpsampleFast.h2v2 plane i0 i1 cw tmp else
+#endif
+                        1
+                if x0 > 1 then
+                    last <- int plane.[i0 + x0 - 1] * 3 + int plane.[i1 + x0 - 1]
+                    this <- int plane.[i0 + x0] * 3 + int plane.[i1 + x0]
+                for x in x0 .. cw - 2 do
                     next <- int plane.[i0 + x + 1] * 3 + int plane.[i1 + x + 1]
                     tmp.[2 * x] <- byte ((this * 3 + last + 8) >>> 4)
                     tmp.[2 * x + 1] <- byte ((this * 3 + next + 7) >>> 4)

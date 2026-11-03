@@ -242,3 +242,155 @@ module Idct =
 
     /// 1x1 output (jpeg_idct_1x1): the DC term only.
     let inline idct1Value (dc: int) : byte = rangeLimit.[((dc + 4) >>> 3) &&& 1023]
+
+#if !FABLE_COMPILER
+/// .NET fast path for `Idct.islow` (AVX2): both passes on eight lanes, with the zero-column
+/// and zero-row shortcuts as lane selects, so the result is bit-identical to the scalar
+/// code for every input (the shortcuts differ from the full formula only on overflow).
+module IdctFast =
+    open System
+    open System.Runtime.Intrinsics
+    open System.Runtime.Intrinsics.X86
+
+    let private ConstBits = Idct.ConstBits
+    let private Pass1Bits = Idct.Pass1Bits
+
+    let supported = Avx2.IsSupported
+
+    type private V = Vector256<int>
+
+    let inline private transpose (struct (r0: V, r1: V, r2: V, r3: V, r4: V, r5: V, r6: V, r7: V)) =
+        let t0 = Avx2.UnpackLow(r0, r1)
+        let t1 = Avx2.UnpackHigh(r0, r1)
+        let t2 = Avx2.UnpackLow(r2, r3)
+        let t3 = Avx2.UnpackHigh(r2, r3)
+        let t4 = Avx2.UnpackLow(r4, r5)
+        let t5 = Avx2.UnpackHigh(r4, r5)
+        let t6 = Avx2.UnpackLow(r6, r7)
+        let t7 = Avx2.UnpackHigh(r6, r7)
+        let u0 = Avx2.UnpackLow(t0.AsInt64(), t2.AsInt64()).AsInt32()
+        let u1 = Avx2.UnpackHigh(t0.AsInt64(), t2.AsInt64()).AsInt32()
+        let u2 = Avx2.UnpackLow(t1.AsInt64(), t3.AsInt64()).AsInt32()
+        let u3 = Avx2.UnpackHigh(t1.AsInt64(), t3.AsInt64()).AsInt32()
+        let u4 = Avx2.UnpackLow(t4.AsInt64(), t6.AsInt64()).AsInt32()
+        let u5 = Avx2.UnpackHigh(t4.AsInt64(), t6.AsInt64()).AsInt32()
+        let u6 = Avx2.UnpackLow(t5.AsInt64(), t7.AsInt64()).AsInt32()
+        let u7 = Avx2.UnpackHigh(t5.AsInt64(), t7.AsInt64()).AsInt32()
+        struct (Avx2.Permute2x128(u0, u4, 0x20uy), Avx2.Permute2x128(u1, u5, 0x20uy),
+                Avx2.Permute2x128(u2, u6, 0x20uy), Avx2.Permute2x128(u3, u7, 0x20uy),
+                Avx2.Permute2x128(u0, u4, 0x31uy), Avx2.Permute2x128(u1, u5, 0x31uy),
+                Avx2.Permute2x128(u2, u6, 0x31uy), Avx2.Permute2x128(u3, u7, 0x31uy))
+
+    /// One 1-D pass of jidctint over 8 lanes: element i of the tuple is input i. Lanes whose
+    /// inputs 1..7 are zero take `dc`, the others (value + round) >>> shift.
+    let inline private pass (struct (x0: V, x1: V, x2: V, x3: V, x4: V, x5: V, x6: V, x7: V)) (dc: V) (shift: int) (round: int) =
+        let inline k (c: int) = Vector256.Create c
+        let zeroAc = Vector256.Equals(x1 ||| x2 ||| x3 ||| x4 ||| x5 ||| x6 ||| x7, V.Zero)
+        let z1 = (x2 + x6) * k 4433
+        let tmp2 = z1 + x6 * k -15137
+        let tmp3 = z1 + x2 * k 6270
+        let tmp0 = Vector256.ShiftLeft(x0 + x4, ConstBits)
+        let tmp1 = Vector256.ShiftLeft(x0 - x4, ConstBits)
+        let tmp10 = tmp0 + tmp3
+        let tmp13 = tmp0 - tmp3
+        let tmp11 = tmp1 + tmp2
+        let tmp12 = tmp1 - tmp2
+        let z1 = x7 + x1
+        let z2 = x5 + x3
+        let z3 = x7 + x3
+        let z4 = x5 + x1
+        let z5 = (z3 + z4) * k 9633
+        let z1 = z1 * k -7373
+        let z2 = z2 * k -20995
+        let z3 = z3 * k -16069 + z5
+        let z4 = z4 * k -3196 + z5
+        let t0 = x7 * k 2446 + z1 + z3
+        let t1 = x5 * k 16819 + z2 + z4
+        let t2 = x3 * k 25172 + z2 + z3
+        let t3 = x1 * k 12299 + z1 + z4
+        let r = k round
+        let inline d (v: V) = Vector256.ConditionalSelect(zeroAc, dc, Vector256.ShiftRightArithmetic(v + r, shift))
+        struct (d (tmp10 + t3), d (tmp11 + t2), d (tmp12 + t1), d (tmp13 + t0),
+                d (tmp13 - t0), d (tmp12 - t1), d (tmp11 - t2), d (tmp10 - t3))
+
+    let inline private load (block: int[]) (i: int) : V = Vector256.Create<int>(block, 8 * i)
+
+    /// Same contract as Idct.islow (no workspace needed).
+    let islow (block: int[]) (out: byte[]) (outOff: int) (stride: int) =
+        let x0 = load block 0
+        // Pass 1 on columns: lane = column, tuple element i = row i.
+        let p1 = pass (struct (x0, load block 1, load block 2, load block 3, load block 4, load block 5, load block 6, load block 7))
+                      (Vector256.ShiftLeft(x0, Pass1Bits)) (ConstBits - Pass1Bits) (1 <<< (ConstBits - Pass1Bits - 1))
+        // Pass 2 on rows: lane = row, element i = column i.
+        let struct (w0, w1, w2, w3, w4, w5, w6, w7) = transpose p1
+        let sh = ConstBits + Pass1Bits + 3
+        let dc2 = Vector256.ShiftRightArithmetic(w0 + Vector256.Create(1 <<< (Pass1Bits + 2)), Pass1Bits + 3)
+        let p2 = pass (struct (w0, w1, w2, w3, w4, w5, w6, w7)) dc2 sh (1 <<< (sh - 1))
+        // Back to lane = column, element = row; then rangeLimit arithmetically:
+        // rangeLimit.[m] = clamp(((m + 512) &&& 1023) - 384, 0, 255) for m = x &&& 1023.
+        let struct (o0, o1, o2, o3, o4, o5, o6, o7) = transpose p2
+        let m1023 = Vector256.Create 1023
+        let c512 = Vector256.Create 512
+        let c384 = Vector256.Create 384
+        let c255 = Vector256.Create 255
+        let inline put (i: int) (v: V) =
+            let m = v &&& m1023
+            let c = Vector256.Min(Vector256.Max(((m + c512) &&& m1023) - c384, V.Zero), c255)
+            let s16 = Vector256.Narrow(c, c)
+            let b8 = Vector256.Narrow(s16.AsUInt16(), s16.AsUInt16())
+            let bytes = b8.GetLower().AsUInt64().ToScalar()
+            let o = outOff + i * stride
+            Buffers.Binary.BinaryPrimitives.WriteUInt64LittleEndian(Span<byte>(out, o, 8), bytes)
+        put 0 o0
+        put 1 o1
+        put 2 o2
+        put 3 o3
+        put 4 o4
+        put 5 o5
+        put 6 o6
+        put 7 o7
+#endif
+
+#if !FABLE_COMPILER
+/// .NET fast paths (AVX2) for the interior of libjpeg's fancy upsamplers; bit-identical to
+/// the scalar loops in Jpeg.fs. Each returns the first input column it did not process.
+module UpsampleFast =
+    open System.Runtime.Intrinsics
+    open System.Runtime.Intrinsics.X86
+
+    let supported = Avx2.IsSupported
+
+    let inline private ld (a: byte[]) (o: int) = Avx2.ConvertToVector256Int16(Vector128.Create<byte>(a, o))
+
+    let inline private store (even: Vector256<int16>) (odd: Vector256<int16>) (dst: byte[]) (o: int) =
+        let packed = Avx2.PackUnsignedSaturate(Avx2.UnpackLow(even, odd), Avx2.UnpackHigh(even, odd))
+        packed.CopyTo(dst, o)
+
+    /// h2v2_fancy_upsample, columns 1 .. while 16 fit: near row at i0, far row at i1.
+    let h2v2 (plane: byte[]) (i0: int) (i1: int) (cw: int) (dst: byte[]) : int =
+        let c3 = Vector256.Create 3s
+        let b8 = Vector256.Create 8s
+        let b7 = Vector256.Create 7s
+        let mutable x = 1
+        while x + 16 <= cw - 1 && i0 + x + 17 <= plane.Length && i1 + x + 17 <= plane.Length && 2 * x + 32 <= dst.Length do
+            let cs = ld plane (i0 + x) * c3 + ld plane (i1 + x)
+            let csp = ld plane (i0 + x - 1) * c3 + ld plane (i1 + x - 1)
+            let csn = ld plane (i0 + x + 1) * c3 + ld plane (i1 + x + 1)
+            let t = cs * c3
+            store (Vector256.ShiftRightLogical(t + csp + b8, 4)) (Vector256.ShiftRightLogical(t + csn + b7, 4)) dst (2 * x)
+            x <- x + 16
+        x
+
+    /// h2v1_fancy_upsample, columns 1 .. while 16 fit: input row at i0.
+    let h2v1 (plane: byte[]) (i0: int) (cw: int) (dst: byte[]) : int =
+        let c3 = Vector256.Create 3s
+        let b1 = Vector256.Create 1s
+        let b2 = Vector256.Create 2s
+        let mutable x = 1
+        while x + 16 <= cw - 1 && i0 + x + 17 <= plane.Length && 2 * x + 32 <= dst.Length do
+            let t = ld plane (i0 + x) * c3
+            store (Vector256.ShiftRightLogical(t + ld plane (i0 + x - 1) + b1, 2))
+                  (Vector256.ShiftRightLogical(t + ld plane (i0 + x + 1) + b2, 2)) dst (2 * x)
+            x <- x + 16
+        x
+#endif
