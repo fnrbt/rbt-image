@@ -18,6 +18,7 @@ let private usage () =
     eprintfn "  fuzz <format> --seed n --from i --to j [--timeout-ms t] [--out dir]"
     eprintfn "  regress [--timeout-ms t]                    decode tests/regressions/**/*.bin"
     eprintfn "  bench [--scalar-too] <dir>...               decode time per MP vs the native reference"
+    eprintfn "  codec-test                                  unit tests of Inflate, Lzw and Predictors"
     2
 
 [<EntryPoint>]
@@ -34,6 +35,7 @@ let main argv =
         Fuzz.run repo format (int (defaultArg (value "--seed") "1")) (int (defaultArg (value "--from") "0"))
             (int (defaultArg (value "--to") "1000")) (int (defaultArg (value "--timeout-ms") "5000")) out
     | "regress" :: _ -> Fuzz.regress (repoRoot ()) (int (defaultArg (value "--timeout-ms") "10000"))
+    | "codec-test" :: _ -> CodecTests.run ()
     | "bench" :: rest ->
         let dirs = rest |> List.filter (fun a -> not (a.StartsWith "--"))
         Bench.run (repoRoot ()) dirs (flag "--scalar-too")
