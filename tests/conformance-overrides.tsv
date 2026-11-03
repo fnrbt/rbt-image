@@ -24,3 +24,10 @@ jpeg/edge/hostile_sos_comp.jpg	fail	scan references an unknown component
 jpeg/edge/hostile_progression.jpg	fail	DC scan with Se=5: bad progression parameters (libjpeg errors too; Pillow returns grey)
 jpeg/edge/trunc_progressive_scan3.jpg	ljt	truncated in the third scan: libjpeg-turbo block smoothing of the incomplete coefficients; stb_image does not smooth
 jpeg/edge/trunc_progressive_after3.jpg	ljt	truncated after the third scan: libjpeg-turbo block smoothing; stb_image does not smooth
+webp/edge/trunc-anim-70.webp	nocrash	truncated copy (tools/corpus/gen-webp.sh): WebPDecodeRGBA / WebPAnimDecoder fail on it; we return the decoded part (partial), like an incremental decoder
+webp/edge/trunc-lossless-5.webp	nocrash	truncated copy (tools/corpus/gen-webp.sh): WebPDecodeRGBA / WebPAnimDecoder fail on it; we return the decoded part (partial), like an incremental decoder
+webp/edge/trunc-lossless-50.webp	nocrash	truncated copy (tools/corpus/gen-webp.sh): WebPDecodeRGBA / WebPAnimDecoder fail on it; we return the decoded part (partial), like an incremental decoder
+webp/edge/trunc-lossy-60.webp	nocrash	truncated copy (tools/corpus/gen-webp.sh): WebPDecodeRGBA / WebPAnimDecoder fail on it; we return the decoded part (partial), like an incremental decoder
+webp/edge/trunc-lossy-alpha-30.webp	nocrash	truncated copy (tools/corpus/gen-webp.sh): WebPDecodeRGBA / WebPAnimDecoder fail on it; we return the decoded part (partial), like an incremental decoder
+webp/edge/trunc-lossy-alpha-80.webp	nocrash	truncated copy (tools/corpus/gen-webp.sh): WebPDecodeRGBA / WebPAnimDecoder fail on it; we return the decoded part (partial), like an incremental decoder
+webp/edge/trunc-lossy-header.webp	nocrash	truncated copy (tools/corpus/gen-webp.sh): WebPDecodeRGBA / WebPAnimDecoder fail on it; we return the decoded part (partial), like an incremental decoder
