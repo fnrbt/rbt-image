@@ -1,2 +1,24 @@
 # Per-file exceptions to the default rules in tests/Rbt.Image.Tests/Conformance.fs.
 # path (relative to tests/corpus)<TAB>rule (exact | tol:N | fail | nocrash | skip | gifsuite | ref:<path>)<TAB>why
+jpeg/edge/trunc_header_only.jpg	fail	ends before the first scan: nothing displayable (stb_image returns an image of garbage)
+jpeg/edge/trunc_after_sos.jpg	ljt	no entropy data: libjpeg-turbo's grey image; stb_image's recovery differs
+jpeg/edge/trunc_baseline_60.jpg	ljt	truncated: libjpeg-turbo fills the missing blocks with grey; stb_image decodes zero bits
+jpeg/edge/trunc_progressive_last.jpg	ljt	truncated in the last scan; stb_image's recovery differs
+jpeg/edge/no_eoi.jpg	ljt	no EOI; the image is complete
+jpeg/edge/no_dht.jpg	ljt	MJPEG-style, no DHT: libjpeg-turbo's default (Annex K) tables; stb_image has none
+jpeg/edge/restart_missing_rst.jpg	ljt	one RST marker missing: libjpeg's resynchronisation (one interval lost)
+jpeg/edge/restart_wrong_rst.jpg	ljt	one RST marker misnumbered: libjpeg's resynchronisation
+jpeg/edge/restart_garbage.jpg	nocrash	garbage in one restart interval: libjpeg decodes it as garbage until the next RST, we drop the rest of the interval at the first bad Huffman code (grey)
+jpeg/edge/corrupt_mid_baseline.jpg	nocrash	bad Huffman codes without restarts: libjpeg continues with garbage, we stop the scan (grey below)
+jpeg/edge/hostile_huge.jpg	fail	65535x65535 claimed: over the pixel limit
+jpeg/edge/hostile_zero_width.jpg	fail	zero width
+jpeg/edge/hostile_sampling0.jpg	fail	sampling factor 0
+jpeg/edge/hostile_sampling5.jpg	fail	sampling factor 5
+jpeg/edge/hostile_sampling3.jpg	nocrash	sampling 3x2 changes the MCU layout: the entropy data no longer fits (garbage, partial)
+jpeg/edge/hostile_quant_slot.jpg	fail	quantization table index 7
+jpeg/edge/hostile_dup_ids.jpg	fail	duplicate component ids: the scan references an id the frame lacks (libjpeg-turbo repairs the ids)
+jpeg/edge/hostile_precision12.jpg	fail	12-bit samples: unsupported
+jpeg/edge/hostile_dnl.jpg	fail	height 0 (DNL): unsupported
+jpeg/edge/hostile_huff_slot.jpg	fail	scan uses undefined Huffman table slot 3 (libjpeg-turbo substitutes a default table)
+jpeg/edge/hostile_sos_comp.jpg	fail	scan references an unknown component
+jpeg/edge/hostile_progression.jpg	fail	DC scan with Se=5: bad progression parameters (libjpeg errors too; Pillow returns grey)
