@@ -24,52 +24,95 @@ module Inflate =
         lazy (Huffman.ofLengths (Array.init 288 (fun i -> if i < 144 then 8 elif i < 256 then 9 elif i < 280 then 7 else 8)) true)
     let private fixedDist = lazy (Huffman.ofLengths (Array.create 30 5) true)
 
-    /// Output sink: a fixed buffer (stops when full) or a growing one (up to a limit).
-    type private Sink(initial: byte[], start: int, fixedLength: int, grow: bool, limit: int, ctx: DecodeContext) =
-        let mutable buf = initial
-        let mutable pos = start
-        let fin = if grow then System.Int32.MaxValue else start + fixedLength
-        member _.Buffer = buf
-        member _.Pos = pos
-        member _.Full = pos >= fin
-        /// Make room for n more bytes; false when a fixed buffer is full.
-        member _.Room(n: int) : int =
-            if not grow then min n (fin - pos)
-            else
-                if pos + n > buf.Length then
-                    if pos + n > limit then fail (LimitExceeded(sprintf "inflate output exceeds %d bytes" limit))
-                    let cap = min limit (max (pos + n) (max 4096 (if buf.Length > limit / 2 then limit else buf.Length * 2)))
-                    ctx.Reserve(int64 (cap - buf.Length))
-                    let nb = Array.zeroCreate<byte> cap
-                    System.Array.Copy(buf, nb, pos)
-                    buf <- nb
-                n
-        member _.Put(b: byte) =
-            buf.[pos] <- b
-            pos <- pos + 1
-        member _.Copy(dist: int, len: int) =
-            let mutable s = pos - dist
-            for _ in 1 .. len do
-                buf.[pos] <- buf.[s]
-                pos <- pos + 1
-                s <- s + 1
-        member _.Write(src: byte[], off: int, len: int) =
-            System.Array.Copy(src, off, buf, pos, len)
-            pos <- pos + len
+    // Block-loop results.
+    [<Literal>]
+    let private EndOfBlock = 0
+    [<Literal>]
+    let private OutputFull = 1
+    [<Literal>]
+    let private InputEnd = 2
+    [<Literal>]
+    let private Corrupt = 3
 
-    let private readDynamic (r: LsbBitReader) =
-        let hlit = r.Read 5 + 257
-        let hdist = r.Read 5 + 1
-        let hclen = r.Read 4 + 4
+    /// Decoder state between calls of the block loop. The bit buffer holds only real input
+    /// bits (Count of them); bits above Count read as zero, so a table lookup near the end
+    /// of the input is valid and a code longer than Count means the input is truncated.
+    [<AllowNullLiteral>]
+    type private State(data: byte[], start: int, fin: int, out: byte[], outStart: int, outEnd: int) =
+        member val Data = data
+        member val Fin = fin
+        member val Pos = start with get, set
+        member val Bits = 0u with get, set
+        member val Count = 0 with get, set
+        member val Final = false with get, set
+        /// 0 = block header next, 1 = stored block, 2 = Huffman block, 3 = done.
+        member val Mode = 0 with get, set
+        member val Stored = 0 with get, set
+        member val Lit = Unchecked.defaultof<HuffmanTable> with get, set
+        member val Dist = Unchecked.defaultof<HuffmanTable> with get, set
+        /// A match cut short by a full output buffer.
+        member val PendLen = 0 with get, set
+        member val PendDist = 0 with get, set
+        member val Out = out with get, set
+        member val OutStart = outStart
+        member val OutPos = outStart with get, set
+        member val OutEnd = outEnd with get, set
+        member val Error = "" with get, set
+
+    let private refill (s: State) =
+        let data = s.Data
+        let fin = s.Fin
+        let mutable b = s.Bits
+        let mutable c = s.Count
+        let mutable p = s.Pos
+        while c <= 24 && p < fin do
+            b <- b ||| (uint32 data.[p] <<< c)
+            p <- p + 1
+            c <- c + 8
+        s.Bits <- b
+        s.Count <- c
+        s.Pos <- p
+
+    /// Read n (0..16) bits; Truncated when the input has fewer.
+    let private take (s: State) (n: int) : int =
+        if n = 0 then 0
+        else
+            if s.Count < n then refill s
+            if s.Count < n then truncated ()
+            let v = int (s.Bits &&& ((1u <<< n) - 1u))
+            s.Bits <- s.Bits >>> n
+            s.Count <- s.Count - n
+            v
+
+    /// Decode one symbol (slow path: code-length codes).
+    let private decodeSym (s: State) (t: HuffmanTable) : int =
+        if s.Count < 16 then refill s
+        let bb = s.Bits
+        let mutable e = t.Table.[int (bb &&& ((1u <<< t.RootBits) - 1u))]
+        if e = Huffman.Invalid then invalid "inflate: invalid code"
+        if e < 0 then
+            let v = ~~~e
+            e <- t.Table.[(v >>> 5) + int ((bb >>> t.RootBits) &&& ((1u <<< (v &&& 31)) - 1u))]
+            if e < 0 then invalid "inflate: invalid code"
+        let len = e &&& 0xFF
+        if len > s.Count then truncated ()
+        s.Bits <- bb >>> len
+        s.Count <- s.Count - len
+        e >>> 8
+
+    let private readDynamic (s: State) =
+        let hlit = take s 5 + 257
+        let hdist = take s 5 + 1
+        let hclen = take s 4 + 4
         if hlit > 286 || hdist > 30 then invalid "inflate: bad code counts"
         let clLens = Array.zeroCreate 19
         for i in 0 .. hclen - 1 do
-            clLens.[clOrder.[i]] <- r.Read 3
+            clLens.[clOrder.[i]] <- take s 3
         let cl = Huffman.ofLengths clLens true
         let lens = Array.zeroCreate (hlit + hdist)
         let mutable i = 0
         while i < hlit + hdist do
-            let sym = Huffman.decodeLsb cl r
+            let sym = decodeSym s cl
             if sym < 16 then
                 lens.[i] <- sym
                 i <- i + 1
@@ -78,57 +121,202 @@ module Inflate =
                     match sym with
                     | 16 ->
                         if i = 0 then invalid "inflate: repeat with no previous length"
-                        lens.[i - 1], 3 + r.Read 2
-                    | 17 -> 0, 3 + r.Read 3
-                    | _ -> 0, 11 + r.Read 7
+                        lens.[i - 1], 3 + take s 2
+                    | 17 -> 0, 3 + take s 3
+                    | _ -> 0, 11 + take s 7
                 if i + rep > hlit + hdist then invalid "inflate: code lengths overflow"
                 for _ in 1 .. rep do
                     lens.[i] <- prev
                     i <- i + 1
         if lens.[256] = 0 then invalid "inflate: no end-of-block code"
-        Huffman.ofLengths (Array.sub lens 0 hlit) true, Huffman.ofLengths (Array.sub lens hlit hdist) true
+        s.Lit <- Huffman.ofLengths (Array.sub lens 0 hlit) true
+        s.Dist <- Huffman.ofLengths (Array.sub lens hlit hdist) true
 
-    /// Decode blocks until the final block or the sink is full. Returns true when done.
-    let private run (data: byte[]) (r: LsbBitReader) (sink: Sink) : bool =
-        let mutable final = false
-        let mutable stop = false
-        while not final && not stop do
-            final <- r.Read 1 = 1
-            match r.Read 2 with
-            | 0 ->
-                r.AlignToByte()
-                let len = r.Read 16
-                let nlen = r.Read 16
-                if len <> (~~~nlen &&& 0xFFFF) then invalid "inflate: stored block length mismatch"
-                let p = r.BytePosition
-                let avail = min len (r.End - p)
-                let n = sink.Room avail
-                sink.Write(data, p, n)
-                r.Seek(p + n)
-                if n < len then
-                    if sink.Full then stop <- true else truncated ()
-            | 3 -> invalid "inflate: reserved block type"
-            | t ->
-                let lit, dist = if t = 1 then fixedLit.Force(), fixedDist.Force() else readDynamic r
-                let mutable endOfBlock = false
-                while not endOfBlock && not stop do
-                    let sym = Huffman.decodeLsb lit r
-                    if sym < 256 then
-                        if sink.Room 1 = 1 then sink.Put(byte sym) else stop <- true
-                    elif sym = 256 then endOfBlock <- true
+    /// Copy a match of n bytes from dist back (dist <= op - start already checked).
+    let inline private copyMatch (out: byte[]) (op: int) (dist: int) (n: int) =
+        if dist >= n && n > 32 then System.Array.Copy(out, op - dist, out, op, n)
+        elif dist = 1 then
+            let b = out.[op - 1]
+            for k in op .. op + n - 1 do
+                out.[k] <- b
+        else
+            let src = op - dist
+            for k in 0 .. n - 1 do
+                out.[op + k] <- out.[src + k]
+
+    /// The Huffman block loop: literals and matches until end of block, a full output,
+    /// the end of the input or corrupt data. Works on locals; writes the state back.
+    let private huffBlock (s: State) : int =
+        let data = s.Data
+        let fin = s.Fin
+        let out = s.Out
+        let oend = s.OutEnd
+        let ostart = s.OutStart
+        let mutable op = s.OutPos
+        let mutable p = s.Pos
+        let mutable bb = s.Bits
+        let mutable bc = s.Count
+        let lt = s.Lit.Table
+        let lroot = s.Lit.RootBits
+        let lmask = (1u <<< lroot) - 1u
+        let dt = s.Dist.Table
+        let droot = s.Dist.RootBits
+        let dmask = (1u <<< droot) - 1u
+        let mutable result = -1
+        // Finish a pending match first.
+        if s.PendLen > 0 then
+            let n = min s.PendLen (oend - op)
+            copyMatch out op s.PendDist n
+            op <- op + n
+            s.PendLen <- s.PendLen - n
+            if s.PendLen > 0 then result <- OutputFull
+        while result < 0 do
+            if bc <= 24 then
+                while bc <= 24 && p < fin do
+                    bb <- bb ||| (uint32 data.[p] <<< bc)
+                    p <- p + 1
+                    bc <- bc + 8
+            let mutable e = lt.[int (bb &&& lmask)]
+            if e < 0 then
+                if e = Huffman.Invalid then e <- -1
+                else
+                    let v = ~~~e
+                    e <- lt.[(v >>> 5) + int ((bb >>> lroot) &&& ((1u <<< (v &&& 31)) - 1u))]
+            if e < 0 then
+                s.Error <- "inflate: invalid literal/length code"
+                result <- Corrupt
+            else
+            let len = e &&& 0xFF
+            if len > bc then result <- InputEnd
+            else
+            let sym = e >>> 8
+            if sym < 256 then
+                if op < oend then
+                    out.[op] <- byte sym
+                    op <- op + 1
+                    bb <- bb >>> len
+                    bc <- bc - len
+                else result <- OutputFull
+            elif sym = 256 then
+                bb <- bb >>> len
+                bc <- bc - len
+                result <- EndOfBlock
+            elif op >= oend then result <- OutputFull
+            else
+                bb <- bb >>> len
+                bc <- bc - len
+                let li = sym - 257
+                if li >= 29 then
+                    s.Error <- "inflate: bad length code"
+                    result <- Corrupt
+                else
+                let ex = lengthExtra.[li]
+                if bc < ex then result <- InputEnd
+                else
+                let mlen = lengthBase.[li] + int (bb &&& ((1u <<< ex) - 1u))
+                bb <- bb >>> ex
+                bc <- bc - ex
+                if bc <= 24 then
+                    while bc <= 24 && p < fin do
+                        bb <- bb ||| (uint32 data.[p] <<< bc)
+                        p <- p + 1
+                        bc <- bc + 8
+                let mutable d = dt.[int (bb &&& dmask)]
+                if d < 0 then
+                    if d = Huffman.Invalid then d <- -1
                     else
-                        let li = sym - 257
-                        if li >= 29 then invalid "inflate: bad length code"
-                        let len = lengthBase.[li] + r.Read lengthExtra.[li]
-                        let di = Huffman.decodeLsb dist r
-                        if di >= 30 then invalid "inflate: bad distance code"
-                        let d = distBase.[di] + r.Read distExtra.[di]
-                        if d > sink.Pos then invalid "inflate: distance too far back"
-                        let n = sink.Room len
-                        sink.Copy(d, n)
-                        if n < len then stop <- true
-            if sink.Full && not final then stop <- true
-        true
+                        let v = ~~~d
+                        d <- dt.[(v >>> 5) + int ((bb >>> droot) &&& ((1u <<< (v &&& 31)) - 1u))]
+                if d < 0 then
+                    s.Error <- "inflate: invalid distance code"
+                    result <- Corrupt
+                else
+                let dlen = d &&& 0xFF
+                if dlen > bc then result <- InputEnd
+                else
+                bb <- bb >>> dlen
+                bc <- bc - dlen
+                let di = d >>> 8
+                if di >= 30 then
+                    s.Error <- "inflate: bad distance code"
+                    result <- Corrupt
+                else
+                let dex = distExtra.[di]
+                if bc < dex then
+                    while bc <= 24 && p < fin do
+                        bb <- bb ||| (uint32 data.[p] <<< bc)
+                        p <- p + 1
+                        bc <- bc + 8
+                if bc < dex then result <- InputEnd
+                else
+                let dist = distBase.[di] + int (bb &&& ((1u <<< dex) - 1u))
+                bb <- bb >>> dex
+                bc <- bc - dex
+                if dist > op - ostart then
+                    s.Error <- "inflate: distance too far back"
+                    result <- Corrupt
+                else
+                let n = min mlen (oend - op)
+                copyMatch out op dist n
+                op <- op + n
+                if n < mlen then
+                    s.PendLen <- mlen - n
+                    s.PendDist <- dist
+                    result <- OutputFull
+        s.OutPos <- op
+        s.Pos <- p
+        s.Bits <- bb
+        s.Count <- bc
+        result
+
+    /// Run until the stream ends (true) or the output is full (false). Raises Truncated
+    /// or InvalidData; the state keeps the output position for partial results.
+    let private step (s: State) : bool =
+        let mutable full = false
+        while s.Mode <> 3 && not full do
+            match s.Mode with
+            | 0 ->
+                s.Final <- take s 1 = 1
+                match take s 2 with
+                | 0 ->
+                    let drop = s.Count &&& 7
+                    s.Bits <- s.Bits >>> drop
+                    s.Count <- s.Count - drop
+                    let len = take s 16
+                    let nlen = take s 16
+                    if len <> (~~~nlen &&& 0xFFFF) then invalid "inflate: stored block length mismatch"
+                    // Give back the whole bytes still in the bit buffer.
+                    s.Pos <- s.Pos - s.Count / 8
+                    s.Bits <- 0u
+                    s.Count <- 0
+                    s.Stored <- len
+                    s.Mode <- 1
+                | 1 ->
+                    s.Lit <- fixedLit.Force()
+                    s.Dist <- fixedDist.Force()
+                    s.Mode <- 2
+                | 2 ->
+                    readDynamic s
+                    s.Mode <- 2
+                | _ -> invalid "inflate: reserved block type"
+            | 1 ->
+                let room = s.OutEnd - s.OutPos
+                let avail = s.Fin - s.Pos
+                let n = min s.Stored (min room avail)
+                System.Array.Copy(s.Data, s.Pos, s.Out, s.OutPos, n)
+                s.Pos <- s.Pos + n
+                s.OutPos <- s.OutPos + n
+                s.Stored <- s.Stored - n
+                if s.Stored = 0 then s.Mode <- (if s.Final then 3 else 0)
+                elif n = room then full <- true
+                else truncated ()
+            | _ ->
+                match huffBlock s with
+                | EndOfBlock -> s.Mode <- (if s.Final then 3 else 0)
+                | OutputFull -> full <- true
+                | InputEnd -> truncated ()
+                | _ -> invalid s.Error
+        not full
 
     let private zlibHeader (data: byte[]) (offset: int) (length: int) =
         if length < 2 then truncated ()
@@ -137,36 +325,51 @@ module Inflate =
         if cmf &&& 0x0F <> 8 || (cmf >>> 4) > 7 || ((cmf <<< 8) ||| flg) % 31 <> 0 then invalid "zlib: bad header"
         if flg &&& 0x20 <> 0 then unsupported "zlib: preset dictionary"
 
-    let private go (data: byte[]) (offset: int) (length: int) (zlib: bool) (sink: Sink) =
-        if offset < 0 || length < 0 || offset + length > data.Length then invalid "inflate: range outside the data"
-        let start =
-            if zlib then
-                zlibHeader data offset length
-                offset + 2
-            else offset
-        let r = LsbBitReader(data, start, offset + length, true)
-        let complete =
-            try run data r sink
-            with DecodeFailure Truncated -> false
-        complete
+    let private streamStart (data: byte[]) (offset: int) (length: int) (zlib: bool) =
+        if offset < 0 || length < 0 || offset > data.Length - length then invalid "inflate: range outside the data"
+        if zlib then
+            zlibHeader data offset length
+            offset + 2
+        else offset
 
     /// Inflate into dst[dstOffset .. dstOffset + dstLength), stopping when it is full.
     /// Raises InvalidData on corrupt data before any output; a corrupt or truncated
     /// stream after some output returns the partial output with Complete = false.
     let into (zlib: bool) (data: byte[]) (offset: int) (length: int) (dst: byte[]) (dstOffset: int) (dstLength: int) : InflateResult =
-        let sink = Sink(dst, dstOffset, dstLength, false, 0, DecodeContext())
+        if dstOffset < 0 || dstLength < 0 || dstOffset > dst.Length - dstLength then invalid "inflate: output range outside the buffer"
+        let start = streamStart data offset length zlib
+        let s = State(data, start, offset + length, dst, dstOffset, dstOffset + dstLength)
         let complete =
-            try go data offset length zlib sink
-            with DecodeFailure (InvalidData _) when sink.Pos > dstOffset -> false
-        { Output = dst; Length = sink.Pos - dstOffset; Complete = complete || sink.Full }
+            try
+                step s |> ignore
+                true
+            with
+            | DecodeFailure Truncated -> false
+            | DecodeFailure (InvalidData _) when s.OutPos > dstOffset -> false
+        { Output = dst; Length = s.OutPos - dstOffset; Complete = complete }
 
     /// Inflate into a new buffer of at most maxOutput bytes (LimitExceeded beyond),
     /// accounted against ctx.
     let toArray (ctx: DecodeContext) (zlib: bool) (data: byte[]) (offset: int) (length: int) (maxOutput: int) : InflateResult =
+        let start = streamStart data offset length zlib
+        let maxOutput = max 0 maxOutput
         let initial = min maxOutput (max 1024 (min (length * 4) (64 * 1024 * 1024)))
         ctx.Reserve(int64 initial)
-        let sink = Sink(Array.zeroCreate initial, 0, 0, true, maxOutput, ctx)
+        let s = State(data, start, offset + length, Array.zeroCreate initial, 0, initial)
         let complete =
-            try go data offset length zlib sink
-            with DecodeFailure (InvalidData _) when sink.Pos > 0 -> false
-        { Output = sink.Buffer; Length = sink.Pos; Complete = complete }
+            try
+                while not (step s) do
+                    // Output full: grow.
+                    let buf = s.Out
+                    if buf.Length >= maxOutput then fail (LimitExceeded(sprintf "inflate output exceeds %d bytes" maxOutput))
+                    let cap = if buf.Length > maxOutput / 2 then maxOutput else max 4096 (buf.Length * 2)
+                    ctx.Reserve(int64 (cap - buf.Length))
+                    let nb = Array.zeroCreate<byte> cap
+                    System.Array.Copy(buf, nb, s.OutPos)
+                    s.Out <- nb
+                    s.OutEnd <- cap
+                true
+            with
+            | DecodeFailure Truncated -> false
+            | DecodeFailure (InvalidData _) when s.OutPos > 0 -> false
+        { Output = s.Out; Length = s.OutPos; Complete = complete }
