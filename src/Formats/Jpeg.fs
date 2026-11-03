@@ -293,6 +293,10 @@ type private Comp(id: int, h: int, v: int, tq: int) =
     [<DefaultValue>] val mutable AcT: HuffTable
     /// Sequential: a scan covered the component without losing data.
     [<DefaultValue>] val mutable Covered: bool
+    /// Progressive: libjpeg's coef_bits (last Al per coefficient, -1 = no data yet) and, for
+    /// coefficients 0..9, their values before the component's latest scan.
+    [<DefaultValue>] val mutable CoefBits: int[]
+    [<DefaultValue>] val mutable PrevBits: int[]
 
 type private ColorSpace =
     | Gray
@@ -325,6 +329,9 @@ type private State(data: byte[], start: int, fin: int) =
     member val Scans = 0 with get, set
     member val Ready = false with get, set
     member val Partial = false with get, set
+    /// Last iMCU row at which an MCU started with data available (libjpeg's
+    /// last_good_iMCU_row), for block smoothing.
+    member val LastGood = 0 with get, set
     member val EoiSeen = false with get, set
     /// Output scale: 8 (full), 4, 2 or 1 eighths.
     member val Scale = 8 with get, set
@@ -507,6 +514,8 @@ let private setup (st: State) (ctx: DecodeContext) (scale: int) =
         let blocks = int64 c.BlocksW * int64 c.BlocksH
         if st.Progressive then
             c.Coefs <- ctx.AllocInt16(blocks * 64L)
+            c.CoefBits <- Array.create 64 -1
+            c.PrevBits <- Array.create 10 -1
         else
             c.Plane <- ctx.AllocBytes(blocks * int64 (s * s))
             Array.fill c.Plane 0 c.Plane.Length 128uy
@@ -752,6 +761,12 @@ let private runScan (st: State) (s: Scratch) (scan: Scan) (pos: int) : int =
         else (if scan.Ah = 0 then 3 else 4)
     for c in comps do
         c.Pred <- 0
+        if st.Progressive then
+            // jdphuff.c start_pass_phuff_decoder: coefficient-bit bookkeeping.
+            for k in min scan.Ss 1 .. min 9 (max scan.Se 9) do
+                c.PrevBits.[k] <- if st.Scans > 1 then c.CoefBits.[k] else 0
+            for k in scan.Ss .. scan.Se do
+                c.CoefBits.[k] <- scan.Al
     let ri = st.RestartInterval
     let mutable expected = 0
     let mutable insufficient = false
@@ -764,7 +779,12 @@ let private runScan (st: State) (s: Scratch) (scan: Scan) (pos: int) : int =
         | 3 -> decodeAcFirst e c ((by * c.BlocksW + bx) * 64) scan.Ss scan.Se scan.Al
         | _ -> decodeAcRefine e c ((by * c.BlocksW + bx) * 64) scan.Ss scan.Se scan.Al
     let mutable restartsLeft = ri
+    let rowDiv = if single then mcusX * c0.V else mcusX
     for m in 0 .. total - 1 do
+        if not insufficient && exhausted e then
+            insufficient <- true
+            lost <- true
+        if not insufficient then st.LastGood <- m / rowDiv
         if ri > 0 then
             if restartsLeft = 0 then
                 // End of a restart interval: find RSTn, resynchronising as libjpeg does
@@ -802,9 +822,6 @@ let private runScan (st: State) (s: Scratch) (scan: Scan) (pos: int) : int =
                 e.EobRun <- 0
                 restartsLeft <- ri
             restartsLeft <- restartsLeft - 1
-        if not insufficient && exhausted e then
-            insufficient <- true
-            lost <- true
         if not insufficient then
             if single then
                 block c0 (m % mcusX) (m / mcusX)
@@ -890,25 +907,150 @@ let private parse (st: State) (ctx: DecodeContext) (stopAtSof: bool) (scaleOrien
 // ---- Output ------------------------------------------------------------------------------
 
 /// Progressive: IDCT every block of the stored coefficients into the planes.
+/// jdcoefct.c smoothing_ok: libjpeg smooths blocks of a progressive image whose low AC
+/// coefficients are not all complete (a truncated file, or scans that stop early).
+let private smoothingOk (st: State) =
+    st.Comps |> Array.forall (fun c ->
+        let q = c.Quant
+        not (isNull q) && q.[0] <> 0 && q.[1] <> 0 && q.[8] <> 0 && q.[16] <> 0 && q.[9] <> 0
+        && q.[2] <> 0 && q.[3] <> 0 && q.[10] <> 0 && q.[17] <> 0 && q.[24] <> 0
+        && c.CoefBits.[0] >= 0)
+    && st.Comps |> Array.exists (fun c ->
+        let mutable any = false
+        for k in 1 .. 9 do
+            if c.CoefBits.[k] <> 0 then any <- true
+        any)
+
+/// One estimate of jdcoefct.c decompress_smooth_data. 64-bit: DC sums times a 16-bit
+/// quantizer exceed 32 bits (not a hot path: only images that need smoothing).
+let private smoothPredict (q00: int) (sum: int) (q: int) (al: int) : int =
+    let num = int64 q00 * int64 sum
+    let mag = (int64 (q <<< 7) + (if num >= 0L then num else -num)) / int64 (q <<< 8)
+    let mutable pred = int mag
+    if al > 0 && pred >= (1 <<< al) then pred <- (1 <<< al) - 1
+    if num >= 0L then pred else -pred
+
+/// Smoothed IDCT input for every block of a component (jdcoefct.c decompress_smooth_data).
+let private smoothComponent (st: State) (c: Comp) (s: Scratch) =
+    let coefs = c.Coefs
+    let q = c.Quant
+    let cur = Array.sub c.CoefBits 0 10
+    let prev = if st.Scans > 1 then Array.copy c.PrevBits else Array.create 10 -1
+    let ws = Array.zeroCreate<int> 64
+    let dc = Array.zeroCreate<int> 25 // 5 x 5 DC neighbourhood: DC01..DC25 = dc.[0..24]
+    let total = st.McuY
+    let lastRow = total - 1
+    let lastCol = c.CompW - 1
+    let blk = s.Block
+    for by in 0 .. c.CompH - 1 do
+        let imcu = by / c.V
+        let b = by - imcu * c.V
+        let blockRows =
+            if imcu < lastRow then c.V
+            else (let r = c.CompH % c.V in if r = 0 then c.V else r)
+        let ibr = imcu * blockRows + b
+        let ibrs = blockRows * total
+        let clampRow r = max 0 (min (c.BlocksH - 1) r)
+        let pRow = if ibr > 0 then by - 1 else by
+        let ppRow = if ibr > 1 then by - 2 else pRow
+        let nRow = if ibr < ibrs - 1 then by + 1 else by
+        let nnRow = if ibr < ibrs - 2 then by + 2 else nRow
+        let rows = [| clampRow ppRow; clampRow pRow; by; clampRow nRow; clampRow nnRow |]
+        let dcAt (r: int) (col: int) = int coefs.[(rows.[r] * c.BlocksW + col) * 64]
+        let bitsArr = if imcu > st.LastGood then prev else cur
+        let changeDc =
+            let mutable all = true
+            for k in 1 .. 9 do
+                if bitsArr.[k] <> -1 then all <- false
+            all
+        for r in 0 .. 4 do
+            let v = dcAt r 0
+            for col in 0 .. 4 do
+                dc.[r * 5 + col] <- v
+        for col in 0 .. lastCol do
+            let off = (by * c.BlocksW + col) * 64
+            for i in 0 .. 63 do
+                ws.[i] <- int coefs.[off + i]
+            if col = 0 && col < lastCol then
+                for r in 0 .. 4 do
+                    let v = dcAt r 1
+                    dc.[r * 5 + 3] <- v
+                    dc.[r * 5 + 4] <- v
+            if col + 1 < lastCol then
+                for r in 0 .. 4 do
+                    dc.[r * 5 + 4] <- dcAt r (col + 2)
+            let inline d (n: int) = dc.[n - 1]
+            let q00 = q.[0]
+            let inline est (k: int) (pos: int) (sum: int) =
+                let al = bitsArr.[k]
+                if al <> 0 && ws.[pos] = 0 then ws.[pos] <- wrap16 (smoothPredict q00 sum q.[pos] al)
+            est 1 1
+                (if changeDc then
+                    -(d 1) - d 2 + d 4 + d 5 - 3 * d 6 + 13 * d 7 - 13 * d 9 + 3 * d 10 - 3 * d 11 + 38 * d 12
+                    - 38 * d 14 + 3 * d 15 - 3 * d 16 + 13 * d 17 - 13 * d 19 + 3 * d 20 - d 21 - d 22 + d 24 + d 25
+                 else -7 * d 11 + 50 * d 12 - 50 * d 14 + 7 * d 15)
+            est 2 8
+                (if changeDc then
+                    -(d 1) - 3 * d 2 - 3 * d 3 - 3 * d 4 - d 5 - d 6 + 13 * d 7 + 38 * d 8 + 13 * d 9 - d 10 + d 16
+                    - 13 * d 17 - 38 * d 18 - 13 * d 19 + d 20 + d 21 + 3 * d 22 + 3 * d 23 + 3 * d 24 + d 25
+                 else -7 * d 3 + 50 * d 8 - 50 * d 18 + 7 * d 23)
+            est 3 16
+                (if changeDc then
+                    d 3 + 2 * d 7 + 7 * d 8 + 2 * d 9 - 5 * d 12 - 14 * d 13 - 5 * d 14 + 2 * d 17 + 7 * d 18 + 2 * d 19 + d 23
+                 else -(d 3) + 13 * d 8 - 24 * d 13 + 13 * d 18 - d 23)
+            est 4 9
+                (if changeDc then -(d 1) + d 5 + 9 * d 7 - 9 * d 9 - 9 * d 17 + 9 * d 19 + d 21 - d 25
+                 else d 10 + d 16 - 10 * d 17 + 10 * d 19 - d 2 - d 20 + d 22 - d 24 + d 4 - d 6 + 10 * d 7 - 10 * d 9)
+            est 5 2
+                (if changeDc then
+                    2 * d 7 - 5 * d 8 + 2 * d 9 + d 11 + 7 * d 12 - 14 * d 13 + 7 * d 14 + d 15 + 2 * d 17 - 5 * d 18 + 2 * d 19
+                 else -(d 11) + 13 * d 12 - 24 * d 13 + 13 * d 14 - d 15)
+            if changeDc then
+                est 6 3 (d 7 - d 9 + 2 * d 12 - 2 * d 14 + d 17 - d 19)
+                est 7 10 (d 7 - 3 * d 8 + d 9 - d 17 + 3 * d 18 - d 19)
+                est 8 17 (d 7 - d 9 - 3 * d 12 + 3 * d 14 + d 17 - d 19)
+                est 9 24 (d 7 + 2 * d 8 + d 9 - d 17 - 2 * d 18 - d 19)
+                let sum =
+                    -2 * d 1 - 6 * d 2 - 8 * d 3 - 6 * d 4 - 2 * d 5 - 6 * d 6 + 6 * d 7 + 42 * d 8 + 6 * d 9 - 6 * d 10
+                    - 8 * d 11 + 42 * d 12 + 152 * d 13 + 42 * d 14 - 8 * d 15 - 6 * d 16 + 6 * d 17 + 42 * d 18
+                    + 6 * d 19 - 6 * d 20 - 2 * d 21 - 6 * d 22 - 8 * d 23 - 6 * d 24 - 2 * d 25
+                ws.[0] <- wrap16 (smoothPredict q00 sum q00 0)
+            blk.[0] <- ws.[0] * q.[0]
+            let mutable ac = false
+            for i in 1 .. 63 do
+                let v = ws.[i]
+                if v <> 0 then
+                    ac <- true
+                    blk.[i] <- v * q.[i]
+                else blk.[i] <- 0
+            idctToPlane s c col by ac
+            for r in 0 .. 4 do
+                for k in 0 .. 3 do
+                    dc.[r * 5 + k] <- dc.[r * 5 + k + 1]
+
+/// Progressive: IDCT every block of the stored coefficients into the planes.
 let private finishProgressive (st: State) (ctx: DecodeContext) (s: Scratch) =
     let blk = s.Block
+    let smooth = smoothingOk st
     for c in st.Comps do
         let bs = c.Bs
         c.Plane <- ctx.AllocBytes(int64 c.BlocksW * int64 c.BlocksH * int64 (bs * bs))
         let q = if isNull c.Quant then Array.zeroCreate 64 else c.Quant
         let coefs = c.Coefs
-        for by in 0 .. c.CompH - 1 do
-            for bx in 0 .. c.CompW - 1 do
-                let off = (by * c.BlocksW + bx) * 64
-                blk.[0] <- int coefs.[off] * q.[0]
-                let mutable ac = false
-                for i in 1 .. 63 do
-                    let v = int coefs.[off + i]
-                    if v <> 0 then
-                        ac <- true
-                        blk.[i] <- v * q.[i]
-                    else blk.[i] <- 0
-                idctToPlane s c bx by ac
+        if smooth then smoothComponent st c s
+        else
+            for by in 0 .. c.CompH - 1 do
+                for bx in 0 .. c.CompW - 1 do
+                    let off = (by * c.BlocksW + bx) * 64
+                    blk.[0] <- int coefs.[off] * q.[0]
+                    let mutable ac = false
+                    for i in 1 .. 63 do
+                        let v = int coefs.[off + i]
+                        if v <> 0 then
+                            ac <- true
+                            blk.[i] <- v * q.[i]
+                        else blk.[i] <- 0
+                    idctToPlane s c bx by ac
         ctx.Release(int64 coefs.Length * 2L)
         c.Coefs <- null
 

@@ -22,3 +22,5 @@ jpeg/edge/hostile_dnl.jpg	fail	height 0 (DNL): unsupported
 jpeg/edge/hostile_huff_slot.jpg	fail	scan uses undefined Huffman table slot 3 (libjpeg-turbo substitutes a default table)
 jpeg/edge/hostile_sos_comp.jpg	fail	scan references an unknown component
 jpeg/edge/hostile_progression.jpg	fail	DC scan with Se=5: bad progression parameters (libjpeg errors too; Pillow returns grey)
+jpeg/edge/trunc_progressive_scan3.jpg	ljt	truncated in the third scan: libjpeg-turbo block smoothing of the incomplete coefficients; stb_image does not smooth
+jpeg/edge/trunc_progressive_after3.jpg	ljt	truncated after the third scan: libjpeg-turbo block smoothing; stb_image does not smooth
