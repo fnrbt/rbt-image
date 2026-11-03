@@ -31,15 +31,16 @@ let private argv () = System.Environment.GetCommandLineArgs() |> Array.skip 1
 let now () = float (System.Diagnostics.Stopwatch.GetTimestamp()) * 1000.0 / float System.Diagnostics.Stopwatch.Frequency
 #endif
 
-/// Fletcher-style checksum with values kept below 2^31 (exact in JS doubles).
+/// Fletcher-style checksum. The modulus keeps every sum below 2^31 (a, b < 2^20, v < 2^19),
+/// so .NET int32 arithmetic never wraps and JS doubles give the same values.
 let hashPixels (frames: Frame[]) =
     let mutable a = 1
     let mutable b = 0
     for f in frames do
         for p in f.Bitmap.Pixels do
             let v = int (p &&& 0xFFFFu) + int (p >>> 16) * 3
-            a <- (a + v) % 2147483629
-            b <- (b + a) % 2147483629
+            a <- (a + v) % 1000003
+            b <- (b + a) % 1000003
     sprintf "%08x%08x" a b
 
 let options = { DecodeOptions.Default with Animate = true; ApplyOrientation = false; Premultiply = false }
