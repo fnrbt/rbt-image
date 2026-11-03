@@ -1092,8 +1092,8 @@ let private getCoeffs (proba: int[]) (bandOff: int[]) (tbr: BoolDecoder) (t: int
                                 v <- 7 + 2 * tbr.GetBit 165
                                 v <- v + tbr.GetBit 145
                         else
-                            let bit1 = tbr.GetBit proba.[pp + 8]
-                            let bit0 = tbr.GetBit proba.[pp + 9 + bit1]
+                            let mutable bit1 = tbr.GetBit proba.[pp + 8]
+                            let mutable bit0 = tbr.GetBit proba.[pp + 9 + bit1]
                             let cat = 2 * bit1 + bit0
                             let tab = kCat3456.[cat]
                             let mutable vv = 0
@@ -1147,10 +1147,10 @@ let private decodePlanes (data: byte[]) (start: int) (fin: int) (ctx: DecodeCont
                 segProba.[s] <- if br.Get() <> 0 then br.GetValue 8 else 255
     if br.Eof then invalid "webp: VP8 segment header"
     // Filter header.
-    let simple = br.Get() <> 0
-    let level = br.GetValue 6
-    let sharpness = br.GetValue 3
-    let useLfDelta = br.Get() <> 0
+    let mutable simple = br.Get() <> 0
+    let mutable level = br.GetValue 6
+    let mutable sharpness = br.GetValue 3
+    let mutable useLfDelta = br.Get() <> 0
     let refLfDelta = Array.zeroCreate 4
     let modeLfDelta = Array.zeroCreate 4
     if useLfDelta then
@@ -1162,7 +1162,7 @@ let private decodePlanes (data: byte[]) (start: int) (fin: int) (ctx: DecodeCont
     let filterType = if level = 0 then 0 elif simple then 1 else 2
     if br.Eof then invalid "webp: VP8 filter header"
     // Partitions.
-    let numParts = 1 <<< br.GetValue 2
+    let mutable numParts = 1 <<< br.GetValue 2
     let lastPart = numParts - 1
     let mutable sizeLeft = fin - p
     if sizeLeft < 3 * lastPart then truncated ()
@@ -1179,13 +1179,13 @@ let private decodePlanes (data: byte[]) (start: int) (fin: int) (ctx: DecodeCont
     parts.[lastPart] <- boolDecoder data partStart sizeLeft
     if partStart >= fin then truncated ()
     // Quantizers.
-    let baseQ0 = br.GetValue 7
+    let mutable baseQ0 = br.GetValue 7
     let readDq () = if br.Get() <> 0 then br.GetSignedValue 4 else 0
-    let dqy1Dc = readDq ()
-    let dqy2Dc = readDq ()
-    let dqy2Ac = readDq ()
-    let dquvDc = readDq ()
-    let dquvAc = readDq ()
+    let mutable dqy1Dc = readDq ()
+    let mutable dqy2Dc = readDq ()
+    let mutable dqy2Ac = readDq ()
+    let mutable dquvDc = readDq ()
+    let mutable dquvAc = readDq ()
     // Per segment: y1 dc, y1 ac, y2 dc, y2 ac, uv dc, uv ac.
     let dqm = Array.zeroCreate (4 * 6)
     for i in 0 .. 3 do
@@ -1207,8 +1207,8 @@ let private decodePlanes (data: byte[]) (start: int) (fin: int) (ctx: DecodeCont
         proba.[i] <- if br.GetBit(int kCoeffsUpdateProba.[i]) <> 0 then br.GetValue 8 else int kCoeffsProba0.[i]
     // bandsPtr[t][n] = offset of proba[t][kBands[n]]
     let bandOff = Array.init (4 * 17) (fun k -> let t = k / 17 in let n = k % 17 in (t * 8 + kBands.[n]) * 33)
-    let useSkipProba = br.Get() <> 0
-    let skipP = if useSkipProba then br.GetValue 8 else 0
+    let mutable useSkipProba = br.Get() <> 0
+    let mutable skipP = if useSkipProba then br.GetValue 8 else 0
     // Filter strengths [segment][i4x4].
     let fstrengths = Array.create 8 noFilter
     if filterType > 0 then
@@ -1277,7 +1277,7 @@ let private decodePlanes (data: byte[]) (start: int) (fin: int) (ctx: DecodeCont
                     else br.GetBit segProba.[2] + 2
                 else 0
             mbSkip.[mbX] <- if useSkipProba then br.GetBit skipP else 0
-            let i4x4 = br.GetBit 145 = 0
+            let mutable i4x4 = br.GetBit 145 = 0
             mbI4x4.[mbX] <- i4x4
             let t = 4 * mbX
             if not i4x4 then
@@ -1340,7 +1340,7 @@ let private decodePlanes (data: byte[]) (start: int) (fin: int) (ctx: DecodeCont
                 if not i4x4 then
                     Array.fill dc 0 16 0
                     let c = nzDcTop.[mbX] + nzDcLeft
-                    let nz = getCoeffs proba bandOff tbr 1 c dqm.[q + 2] dqm.[q + 3] 0 dc 0
+                    let mutable nz = getCoeffs proba bandOff tbr 1 c dqm.[q + 2] dqm.[q + 3] 0 dc 0
                     let f = if nz > 0 then 1 else 0
                     nzDcTop.[mbX] <- f
                     nzDcLeft <- f
@@ -1359,7 +1359,7 @@ let private decodePlanes (data: byte[]) (start: int) (fin: int) (ctx: DecodeCont
                     let mutable nzCoeffs = 0u
                     for _ in 0 .. 3 do
                         let c = l + (tnz &&& 1)
-                        let nz = getCoeffs proba bandOff tbr acType c dqm.[q] dqm.[q + 1] first coeffs dst
+                        let mutable nz = getCoeffs proba bandOff tbr acType c dqm.[q] dqm.[q + 1] first coeffs dst
                         l <- if nz > first then 1 else 0
                         tnz <- (tnz >>> 1) ||| (l <<< 7)
                         nzCoeffs <- (nzCoeffs <<< 2) ||| (if nz > 3 then 3u elif nz > 1 then 2u elif coeffs.[dst] <> 0 then 1u else 0u)
@@ -1378,7 +1378,7 @@ let private decodePlanes (data: byte[]) (start: int) (fin: int) (ctx: DecodeCont
                         let mutable l = lnz &&& 1
                         for _ in 0 .. 1 do
                             let c = l + (tnz &&& 1)
-                            let nz = getCoeffs proba bandOff tbr 2 c dqm.[q + 4] dqm.[q + 5] 0 coeffs dst
+                            let mutable nz = getCoeffs proba bandOff tbr 2 c dqm.[q + 4] dqm.[q + 5] 0 coeffs dst
                             l <- if nz > 0 then 1 else 0
                             tnz <- (tnz >>> 1) ||| (l <<< 3)
                             nzCoeffs <- (nzCoeffs <<< 2) ||| (if nz > 3 then 3u elif nz > 1 then 2u elif coeffs.[dst] <> 0 then 1u else 0u)
@@ -1544,7 +1544,6 @@ let private decodePlanes (data: byte[]) (start: int) (fin: int) (ctx: DecodeCont
                                 filterLoopV false vPlane (uo + 4 * uvStride) uvStride 8 limit il ht
             rowsDone <- mbY + 1
             mbY <- mbY + 1
-    ctx.Release(int64 (yStride + 2 * uvStride + 12 * mbW))
     yPlane, uPlane, vPlane, yStride, uvStride, width, height, rowsDone
 
 // ---------------------------------------------------------------------------------
@@ -1653,5 +1652,4 @@ let decode (data: byte[]) (start: int) (fin: int) (alpha: byte[]) (ctx: DecodeCo
         upsampleChroma uPlane (near * uvStride) (far * uvStride) width uRow
         upsampleChroma vPlane (near * uvStride) (far * uvStride) width vRow
         convertRow yPlane (y * yStride) uRow vRow alpha (y * width) px (y * width) width
-    ctx.Release(int64 (yPlane.Length + uPlane.Length + vPlane.Length))
     { Width = width; Height = height; Pixels = px; Rows = rows }

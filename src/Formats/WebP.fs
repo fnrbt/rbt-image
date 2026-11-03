@@ -290,7 +290,7 @@ let private blendRow (cur: uint32[]) (prev: uint32[]) (off: int) (n: int) =
 let private decodeAnimation (data: byte[]) (cw: int) (ch: int) (loop: int) (frames: Frame list) (orientation: int) (ctx: DecodeContext) : RawImage =
     ctx.CheckDimensions(cw, ch)
     let n = int64 cw * int64 ch
-    let mutable prevDisposed = ctx.AllocPixels n
+    let prevDisposed = ctx.AllocPixels n
     let out = ResizeArray<RawFrame>()
     let mutable partial = false
     let mutable stop = false
@@ -323,7 +323,6 @@ let private decodeAnimation (data: byte[]) (cw: int) (ch: int) (loop: int) (fram
             if not isKey then System.Array.Copy(prevDisposed, cur, int n)
             for y in 0 .. d.H - 1 do
                 System.Array.Copy(d.Px, y * d.W, cur, (f.Y + y) * cw + f.X, d.W)
-            ctx.Release(int64 d.Px.Length * 4L)
             if prev.IsSome && f.Blend && not isKey then
                 let p = prev.Value
                 for y in 0 .. d.H - 1 do
@@ -346,11 +345,8 @@ let private decodeAnimation (data: byte[]) (cw: int) (ch: int) (loop: int) (fram
                 stop <- true
             else
                 // The next frame starts from this one, disposed.
-                let disposed = ctx.AllocPixels n
-                System.Array.Copy(cur, disposed, int n)
-                if f.DisposeBackground then PixelBuffer.fillRect disposed cw ch f.X f.Y f.W f.H 0u
-                ctx.Release(n * 4L)
-                prevDisposed <- disposed
+                System.Array.Copy(cur, prevDisposed, int n)
+                if f.DisposeBackground then PixelBuffer.fillRect prevDisposed cw ch f.X f.Y f.W f.H 0u
                 prev <- Some f
                 prevKey <- isKey
     { Width = cw; Height = ch; Frames = List.ofSeq out; LoopCount = loop; Orientation = orientation

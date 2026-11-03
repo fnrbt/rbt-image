@@ -43,7 +43,7 @@ type internal BitReader(data: byte[], start: int, fin: int) =
         if n = 0 then 0
         else
             if count < n then this.Fill()
-            let v = int (buf &&& ((1u <<< n) - 1u))
+            let mutable v = int (buf &&& ((1u <<< n) - 1u))
             buf <- buf >>> n
             count <- count - n
             v
@@ -192,7 +192,7 @@ let private buildTableChecked (ctx: DecodeContext) (rootBits: int) (codeLengths:
 /// Decode one symbol (libwebp ReadSymbol).
 let inline private readSymbol (t: int[]) (br: BitReader) : int =
     br.Fill15()
-    let v = br.Bits
+    let mutable v = br.Bits
     let ix = int (v &&& 0xFFu)
     let e = t.[ix]
     let bits = e >>> 16
@@ -260,8 +260,8 @@ let private readCodeLengths (ctx: DecodeContext) (br: BitReader) (clcl: int[]) (
     buildTable table 7 clcl CodeLengthCodes |> ignore
     let mutable maxSymbol =
         if br.Read 1 <> 0 then
-            let lengthNBits = 2 + 2 * br.Read 3
-            let m = 2 + br.Read lengthNBits
+            let mutable lengthNBits = 2 + 2 * br.Read 3
+            let mutable m = 2 + br.Read lengthNBits
             if m > numSymbols then invalid "webp lossless: code-length count"
             m
         else numSymbols
@@ -273,7 +273,7 @@ let private readCodeLengths (ctx: DecodeContext) (br: BitReader) (clcl: int[]) (
         else
             maxSymbol <- maxSymbol - 1
             br.Fill15()
-            let e = table.[int (br.Bits &&& 0x7Fu)]
+            let mutable e = table.[int (br.Bits &&& 0x7Fu)]
             br.Consume(e >>> 16)
             let codeLen = e &&& 0xFFFF
             if codeLen < 16 then
@@ -284,7 +284,7 @@ let private readCodeLengths (ctx: DecodeContext) (br: BitReader) (clcl: int[]) (
                 let slot = codeLen - 16
                 let extraBits = match slot with 0 -> 2 | 1 -> 3 | _ -> 7
                 let repeatOffset = if slot = 2 then 11 else 3
-                let repeat = br.Read extraBits + repeatOffset
+                let mutable repeat = br.Read extraBits + repeatOffset
                 if symbol + repeat > numSymbols then invalid "webp lossless: code-length repeat"
                 let length = if codeLen = 16 then prevLen else 0
                 for _ in 1 .. repeat do
@@ -298,13 +298,13 @@ let private readCode (ctx: DecodeContext) (br: BitReader) (alphabet: int) (codeL
         codeLengths.[i] <- 0
     if br.Read 1 <> 0 then
         // Simple code: one or two symbols of length 1.
-        let numSymbols = br.Read 1 + 1
-        let firstBits = if br.Read 1 = 0 then 1 else 8
+        let mutable numSymbols = br.Read 1 + 1
+        let mutable firstBits = if br.Read 1 = 0 then 1 else 8
         codeLengths.[br.Read firstBits] <- 1
         if numSymbols = 2 then codeLengths.[br.Read 8] <- 1
     else
         let clcl = Array.zeroCreate CodeLengthCodes
-        let numCodes = br.Read 4 + 4
+        let mutable numCodes = br.Read 4 + 4
         for i in 0 .. numCodes - 1 do
             clcl.[kCodeLengthCodeOrder.[i]] <- br.Read 3
         readCodeLengths ctx br clcl alphabet codeLengths
@@ -454,7 +454,7 @@ let internal decodeData (br: BitReader) (meta: Meta) (data: uint32[]) (width: in
         else
             br.Fill15()
             if group.UsePacked then
-                let v = int (br.Bits &&& 63u)
+                let mutable v = int (br.Bits &&& 63u)
                 let b = group.PackedBits.[v]
                 if b < 0x100 then
                     br.Consume b
@@ -472,17 +472,17 @@ let internal decodeData (br: BitReader) (meta: Meta) (data: uint32[]) (width: in
                         data.[pos] <- group.LiteralArb ||| (uint32 code <<< 8)
                         literal <- true
                     else
-                        let red = readSymbol group.Red br
-                        let blue = readSymbol group.Blue br
-                        let alpha = readSymbol group.Alpha br
+                        let mutable red = readSymbol group.Red br
+                        let mutable blue = readSymbol group.Blue br
+                        let mutable alpha = readSymbol group.Alpha br
                         if br.Eos then status <- StatusEos
                         else
                             data.[pos] <- (uint32 alpha <<< 24) ||| (uint32 red <<< 16) ||| (uint32 code <<< 8) ||| uint32 blue
                             literal <- true
                 elif code < NumLiteralCodes + NumLengthCodes then
-                    let length = copyDistance (code - NumLiteralCodes) br
-                    let distSymbol = readSymbol group.Dist br
-                    let distCode = copyDistance distSymbol br
+                    let mutable length = copyDistance (code - NumLiteralCodes) br
+                    let mutable distSymbol = readSymbol group.Dist br
+                    let mutable distCode = copyDistance distSymbol br
                     let dist = planeCodeToDistance width distCode
                     if br.Eos then status <- StatusEos
                     elif pos < dist || total - pos < length then status <- StatusError
@@ -535,7 +535,7 @@ type internal Transform =
 let rec private readMeta (ctx: DecodeContext) (br: BitReader) (xsize: int) (ysize: int) (isLevel0: bool) : Meta =
     let cacheBits =
         if br.Read 1 <> 0 then
-            let b = br.Read 4
+            let mutable b = br.Read 4
             if b < 1 || b > MaxCacheBits then invalid "webp lossless: colour cache bits"
             b
         else 0
@@ -546,10 +546,10 @@ let rec private readMeta (ctx: DecodeContext) (br: BitReader) (xsize: int) (ysiz
     let mutable numGroupsMax = 1
     let mutable mapping : int[] = null
     if isLevel0 && br.Read 1 <> 0 then
-        let precision = 2 + br.Read 3
+        let mutable precision = 2 + br.Read 3
         let hx = subSample xsize precision
         let hy = subSample ysize precision
-        let img = decodeSubImage ctx br hx hy
+        let mutable img = decodeSubImage ctx br hx hy
         let n = hx * hy
         huffImage <- ctx.AllocInt32(int64 n)
         for i in 0 .. n - 1 do
@@ -571,12 +571,12 @@ let rec private readMeta (ctx: DecodeContext) (br: BitReader) (xsize: int) (ysiz
                 huffImage.[i] <- mapping.[g]
         else numGroups <- numGroupsMax
     if br.Eos then truncated ()
-    let groups = readGroups ctx br cacheBits numGroups numGroupsMax mapping
+    let mutable groups = readGroups ctx br cacheBits numGroups numGroupsMax mapping
     { Groups = groups; HuffImage = huffImage; HuffXSize = huffXSize; HuffBits = huffBits; CacheBits = cacheBits }
 
 /// A sub-image (transform data, meta Huffman image): no transforms, no meta codes.
 and private decodeSubImage (ctx: DecodeContext) (br: BitReader) (xsize: int) (ysize: int) : uint32[] =
-    let meta = readMeta ctx br xsize ysize false
+    let mutable meta = readMeta ctx br xsize ysize false
     let data = ctx.AllocPixels(int64 xsize * int64 ysize)
     let struct (_, status) = decodeData br meta data xsize ysize
     match status with
@@ -585,17 +585,17 @@ and private decodeSubImage (ctx: DecodeContext) (br: BitReader) (xsize: int) (ys
     | _ -> invalid "webp lossless: bad backward reference"
 
 let private readTransform (ctx: DecodeContext) (br: BitReader) (xsize: int) (ysize: int) (seen: int) : Transform * int =
-    let kind = br.Read 2
+    let mutable kind = br.Read 2
     if seen &&& (1 <<< kind) <> 0 then invalid "webp lossless: repeated transform"
     match kind with
     | 0 | 1 ->
-        let bits = 2 + br.Read 3
-        let d = decodeSubImage ctx br (subSample xsize bits) (subSample ysize bits)
+        let mutable bits = 2 + br.Read 3
+        let mutable d = decodeSubImage ctx br (subSample xsize bits) (subSample ysize bits)
         { Kind = kind; Bits = bits; XSize = xsize; Data = d }, xsize
     | 3 ->
-        let numColors = br.Read 8 + 1
+        let mutable numColors = br.Read 8 + 1
         let bits = if numColors > 16 then 0 elif numColors > 4 then 1 elif numColors > 2 then 2 else 3
-        let pal = decodeSubImage ctx br numColors 1
+        let mutable pal = decodeSubImage ctx br numColors 1
         // ExpandColorMap: delta-coded palette, padded with zeros to the full index range.
         let finalNum = 1 <<< (8 >>> bits)
         let map = ctx.AllocPixels(int64 finalNum)
@@ -814,7 +814,7 @@ let internal decodeLevel0 (ctx: DecodeContext) (br: BitReader) (width: int) (hei
         transforms <- t :: transforms
         xsize <- xs
     if br.Eos then truncated ()
-    let meta = readMeta ctx br xsize height true
+    let mutable meta = readMeta ctx br xsize height true
     let px = ctx.AllocPixels(int64 width * int64 height)
     let struct (decoded, status) = decodeData br meta px xsize height
     let rows =
@@ -834,10 +834,10 @@ let readHeader (data: byte[]) (start: int) (fin: int) : (int * int * bool) optio
     else
         let br = BitReader(data, start, fin)
         br.Read 8 |> ignore
-        let w = br.Read 14 + 1
-        let h = br.Read 14 + 1
-        let a = br.Read 1 <> 0
-        let v = br.Read 3
+        let mutable w = br.Read 14 + 1
+        let mutable h = br.Read 14 + 1
+        let mutable a = br.Read 1 <> 0
+        let mutable v = br.Read 3
         if v <> 0 || br.Eos then None else Some(w, h, a)
 
 /// True when every pixel is opaque.
@@ -875,5 +875,4 @@ let decodeAlpha (data: byte[]) (start: int) (fin: int) (width: int) (height: int
     let px, rows = decodeLevel0 ctx br width height
     for i in 0 .. width * rows - 1 do
         output.[i] <- byte ((px.[i] >>> 8) &&& 0xFFu)
-    ctx.Release(int64 px.Length * 4L)
     rows
