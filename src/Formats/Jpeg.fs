@@ -115,6 +115,9 @@ let private buildHuff (counts: int[]) (symbols: int[]) : HuffTable =
         if n > 0 then
             valOff.[l] <- k - code
             for _ in 1 .. n do
+                // Oversubscribed: checked before the code is used as a table index
+                // (the after-length check below rejects the same tables, but too late).
+                if code >= (1 <<< l) then invalid "jpeg: bad Huffman table"
                 if l <= LookBits then
                     let sym = symbols.[k]
                     let shift = LookBits - l
