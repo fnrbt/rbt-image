@@ -145,18 +145,18 @@ let private buildHuff (counts: int[]) (symbols: int[]) : HuffTable =
 /// the marker's 0xFF.
 [<AllowNullLiteral>]
 type private Reader(data: byte[], fin: int) =
-    [<DefaultValue>] val mutable Pos: int
+    member val Pos = 0 with get, set
     /// Bit buffer, next bit is bit 31.
-    [<DefaultValue>] val mutable Buf: uint32
-    [<DefaultValue>] val mutable Count: int
+    member val Buf = 0u with get, set
+    member val Count = 0 with get, set
     /// Zero bytes fed after a marker or the end.
-    [<DefaultValue>] val mutable Fed: int
+    member val Fed = 0 with get, set
     /// The marker code that stopped the reader, 0x100 for the end of the data, -1 none.
-    [<DefaultValue>] val mutable Marker: int
+    member val Marker = -1 with get, set
     /// An undefined Huffman code was read.
-    [<DefaultValue>] val mutable Bad: bool
+    member val Bad = false with get, set
     /// Progressive AC end-of-band run.
-    [<DefaultValue>] val mutable EobRun: int
+    member val EobRun = 0 with get, set
     member _.Data = data
     member _.Fin = fin
 
@@ -268,35 +268,35 @@ type private Comp(id: int, h: int, v: int, tq: int) =
     member _.V = v
     member _.Tq = tq
     /// Blocks per row / column, padded to whole MCUs.
-    [<DefaultValue>] val mutable BlocksW: int
-    [<DefaultValue>] val mutable BlocksH: int
+    member val BlocksW = 0 with get, set
+    member val BlocksH = 0 with get, set
     /// Blocks covering the component (non-interleaved scans).
-    [<DefaultValue>] val mutable CompW: int
-    [<DefaultValue>] val mutable CompH: int
+    member val CompW = 0 with get, set
+    member val CompH = 0 with get, set
     /// Quantisation table latched at the component's first scan (natural order).
-    [<DefaultValue>] val mutable Quant: int[]
+    member val Quant : int[] = null with get, set
     /// Progressive: raw coefficients, 64 per block, natural order.
-    [<DefaultValue>] val mutable Coefs: int16[]
+    member val Coefs : int16[] = null with get, set
     /// Samples after the IDCT: BlocksW * Bs by BlocksH * Bs.
-    [<DefaultValue>] val mutable Plane: byte[]
-    [<DefaultValue>] val mutable Stride: int
+    member val Plane : byte[] = null with get, set
+    member val Stride = 0 with get, set
     /// IDCT output size (8, 4, 2 or 1).
-    [<DefaultValue>] val mutable Bs: int
+    member val Bs = 0 with get, set
     /// Size of the component at the output scale (libjpeg's downsampled_width/height).
-    [<DefaultValue>] val mutable OutW: int
-    [<DefaultValue>] val mutable OutH: int
+    member val OutW = 0 with get, set
+    member val OutH = 0 with get, set
     /// Upsampling ratios to the output.
-    [<DefaultValue>] val mutable Hr: int
-    [<DefaultValue>] val mutable Vr: int
-    [<DefaultValue>] val mutable Pred: int
-    [<DefaultValue>] val mutable DcT: HuffTable
-    [<DefaultValue>] val mutable AcT: HuffTable
+    member val Hr = 0 with get, set
+    member val Vr = 0 with get, set
+    member val Pred = 0 with get, set
+    member val DcT : HuffTable = null with get, set
+    member val AcT : HuffTable = null with get, set
     /// Sequential: a scan covered the component without losing data.
-    [<DefaultValue>] val mutable Covered: bool
+    member val Covered = false with get, set
     /// Progressive: libjpeg's coef_bits (last Al per coefficient, -1 = no data yet) and, for
     /// coefficients 0..9, their values before the component's latest scan.
-    [<DefaultValue>] val mutable CoefBits: int[]
-    [<DefaultValue>] val mutable PrevBits: int[]
+    member val CoefBits : int[] = null with get, set
+    member val PrevBits : int[] = null with get, set
 
 type private ColorSpace =
     | Gray
@@ -901,7 +901,8 @@ let private parse (st: State) (ctx: DecodeContext) (stopAtSof: bool) (scaleOrien
                 | 0xDE | 0xDF -> unsupported "jpeg: hierarchical JPEG"
                 | 0xDA ->
                     if not st.SofSeen then invalid "jpeg: SOS before SOF"
-                    let scan = parseSos st b segEnd
+                    // mutable: Fable may move a single-use binding to its use.
+                    let mutable scan = parseSos st b segEnd
                     if not st.Ready then
                         let o = if scaleOrientation then st.Orientation else 1
                         setup st ctx (chooseScale ctx st.Width st.Height o)
