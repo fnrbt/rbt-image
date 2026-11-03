@@ -1,15 +1,15 @@
-/// Building blocks shared by every codec: failure signalling, the per-decode allocation
-/// budget, bounds-checked byte reads and EXIF orientation.
-///
-/// Codec functions in Rbt.Image.Codecs raise DecodeFailure for a clean failure (corrupt,
-/// truncated, over a limit). Use `Codec.run` to get a Result instead. Any other exception
-/// escaping a codec is a bug.
-///
-/// Contract for a whole-file format decoder (Rbt.Image.Formats.<Format>):
-///   probe  : byte[] -> ImageInfo            (header only)
-///   decode : byte[] -> DecodeContext -> RawImage
-/// Pixels are produced as straight (non-premultiplied) 0xAARRGGBB; ImageDecoder
-/// premultiplies, applies orientation and downscales.
+// Building blocks shared by every codec: failure signalling, the per-decode allocation
+// budget, bounds-checked byte reads and EXIF orientation.
+//
+// Codec functions in Rbt.Image.Codecs raise DecodeFailure for a clean failure (corrupt,
+// truncated, over a limit). Use `Codec.run` to get a Result instead. Any other exception
+// escaping a codec is a bug.
+//
+// Contract for a whole-file format decoder (Rbt.Image.Formats.<Format>):
+//   probe  : byte[] -> ImageInfo            (header only)
+//   decode : byte[] -> DecodeContext -> RawImage
+// Pixels are produced as straight (non-premultiplied) 0xAARRGGBB; ImageDecoder
+// premultiplies, applies orientation and downscales.
 namespace Rbt.Image.Codecs
 
 open System
