@@ -5,6 +5,7 @@ module Rbt.Image.Formats.WebP
 
 open Rbt.Image
 open Rbt.Image.Codecs
+open System.Runtime.CompilerServices
 
 [<Literal>]
 let private AlphaFlag = 0x10
@@ -16,7 +17,7 @@ let private AllValidFlags = 0x3E
 type private Chunk = { Tag: string; Payload: int; Size: int }
 
 let private tagAt (data: byte[]) (pos: int) =
-    System.String([| char data.[pos]; char data.[pos + 1]; char data.[pos + 2]; char data.[pos + 3] |])
+    String.init 4 (fun i -> string (char data.[pos + i]))
 
 /// Padded size of a chunk with payload size n, including the 8-byte header.
 let inline private diskSize (n: int64) = (8L + n + 1L) &&& ~~~1L
@@ -63,6 +64,7 @@ let private imageInfo (data: byte[]) (c: Chunk) =
 // ---------------------------------------------------------------------------------
 // Alpha (alpha_dec.c).
 
+[<MethodImpl(MethodImplOptions.AggressiveOptimization)>]
 let private unfilterAlpha (filter: int) (plane: byte[]) (width: int) (rows: int) =
     for y in 0 .. rows - 1 do
         let row = y * width
@@ -279,6 +281,7 @@ let probe (data: byte[]) : ImageInfo =
 // ---------------------------------------------------------------------------------
 // Animation (anim_decode.c).
 
+[<MethodImpl(MethodImplOptions.AggressiveOptimization)>]
 let private blendRow (cur: uint32[]) (prev: uint32[]) (off: int) (n: int) =
     for i in off .. off + n - 1 do
         let s = cur.[i]
@@ -360,7 +363,8 @@ let decode (data: byte[]) (ctx: DecodeContext) : RawImage =
         ctx.CheckDimensions(w, h)
         let alphaData = if image.Tag = "VP8 " then alpha |> Option.map (fun a -> a.Payload, a.Size) else None
         let d = decodeImage data image data.Length alphaData ctx
-        let anyAlpha = hasAlpha || not (PixelBuffer.isOpaque d.Px)
+        // A lossy image without ALPH is opaque; a lossless one may have alpha despite its hint.
+        let anyAlpha = hasAlpha || (image.Tag = "VP8L" && not (Vp8l.isOpaque d.Px))
         { Width = d.W; Height = d.H; Frames = [ { Pixels = d.Px; DelayMs = 0 } ]; LoopCount = 1
           Orientation = orientation; Partial = d.Partial; HasAlpha = anyAlpha }
     | Animated(cw, ch, loop, frames, _, orientation, _) ->

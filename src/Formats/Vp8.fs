@@ -6,6 +6,7 @@ module Rbt.Image.Formats.Vp8
 
 open Rbt.Image
 open Rbt.Image.Codecs
+open System.Runtime.CompilerServices
 
 // Tables from libwebp 1.5.0 (src/dec/tree_dec.c, src/dec/quant_dec.c), extracted by script.
 /// [type][band][ctx][proba] = 4 x 8 x 3 x 11
@@ -365,6 +366,7 @@ type internal BoolDecoder(data: byte[], start: int, size: int) =
     let mutable range = 254        // range - 1
     let mutable bits = -8
     let mutable eof = false
+    let norm = kNormShift
 
     member private _.LoadNewBytes() =
         if pos < loadMax then
@@ -385,6 +387,7 @@ type internal BoolDecoder(data: byte[], start: int, size: int) =
 
     member _.Eof = eof
 
+    [<MethodImpl(MethodImplOptions.AggressiveInlining)>]
     member this.GetBit(prob: int) : int =
         if bits < 0 then this.LoadNewBytes()
         let p = bits
@@ -399,11 +402,12 @@ type internal BoolDecoder(data: byte[], start: int, size: int) =
             else
                 r <- split + 1
                 0
-        let shift = kNormShift.[r]
+        let shift = norm.[r]
         bits <- bits - shift
         range <- (r <<< shift) - 1
         bit
 
+    [<MethodImpl(MethodImplOptions.AggressiveInlining)>]
     member this.GetSigned(v: int) : int =
         if bits < 0 then this.LoadNewBytes()
         let p = bits
@@ -661,10 +665,15 @@ let private predLuma4 (mode: int) (d: byte[]) (o: int) =
         let c = left 1
         let dd = left 2
         let e = left 3
-        let rows = [| avg3 a b c; avg3 b c dd; avg3 c dd e; avg3 dd e e |]
-        for y in 0 .. 3 do
-            for x in 0 .. 3 do
-                dst x y rows.[y]
+        let r0 = avg3 a b c
+        let r1 = avg3 b c dd
+        let r2 = avg3 c dd e
+        let r3 = avg3 dd e e
+        for x in 0 .. 3 do
+            dst x 0 r0
+            dst x 1 r1
+            dst x 2 r2
+            dst x 3 r3
     | 4 ->
         // RD
         let i = left 0
@@ -780,105 +789,253 @@ let private predLuma4 (mode: int) (d: byte[]) (o: int) =
         dst 3 3 l
 
 // ---------------------------------------------------------------------------------
-// Loop filter (dsp/dec.c), on a plane with a stride.
+// Loop filter (dsp/dec.c), on a plane with a stride. The per-pixel helpers of libwebp
+// (NeedsFilter2, Hev, DoFilter2/4/6) are fused so each sample is loaded once.
 
 let inline private sclip1 (v: int) = if v < -128 then -128 elif v > 127 then 127 else v
 let inline private sclip2 (v: int) = if v < -16 then -16 elif v > 15 then 15 else v
-let inline private clip1 (v: int) = if v < 0 then 0 elif v > 255 then 255 else v
-
-let private doFilter2 (p: byte[]) (i: int) (step: int) =
-    let p1 = int p.[i - 2 * step]
-    let p0 = int p.[i - step]
-    let q0 = int p.[i]
-    let q1 = int p.[i + step]
-    let a = 3 * (q0 - p0) + sclip1 (p1 - q1)
-    let a1 = sclip2 ((a + 4) >>> 3)
-    let a2 = sclip2 ((a + 3) >>> 3)
-    p.[i - step] <- byte (clip1 (p0 + a2))
-    p.[i] <- byte (clip1 (q0 - a1))
-
-let private doFilter4 (p: byte[]) (i: int) (step: int) =
-    let p1 = int p.[i - 2 * step]
-    let p0 = int p.[i - step]
-    let q0 = int p.[i]
-    let q1 = int p.[i + step]
-    let a = 3 * (q0 - p0)
-    let a1 = sclip2 ((a + 4) >>> 3)
-    let a2 = sclip2 ((a + 3) >>> 3)
-    let a3 = (a1 + 1) >>> 1
-    p.[i - 2 * step] <- byte (clip1 (p1 + a3))
-    p.[i - step] <- byte (clip1 (p0 + a2))
-    p.[i] <- byte (clip1 (q0 - a1))
-    p.[i + step] <- byte (clip1 (q1 - a3))
-
-let private doFilter6 (p: byte[]) (i: int) (step: int) =
-    let p2 = int p.[i - 3 * step]
-    let p1 = int p.[i - 2 * step]
-    let p0 = int p.[i - step]
-    let q0 = int p.[i]
-    let q1 = int p.[i + step]
-    let q2 = int p.[i + 2 * step]
-    let a = sclip1 (3 * (q0 - p0) + sclip1 (p1 - q1))
-    let a1 = (27 * a + 63) >>> 7
-    let a2 = (18 * a + 63) >>> 7
-    let a3 = (9 * a + 63) >>> 7
-    p.[i - 3 * step] <- byte (clip1 (p2 + a3))
-    p.[i - 2 * step] <- byte (clip1 (p1 + a2))
-    p.[i - step] <- byte (clip1 (p0 + a1))
-    p.[i] <- byte (clip1 (q0 - a1))
-    p.[i + step] <- byte (clip1 (q1 - a2))
-    p.[i + 2 * step] <- byte (clip1 (q2 - a3))
-
-let inline private hev (p: byte[]) (i: int) (step: int) (thresh: int) =
-    let p1 = int p.[i - 2 * step]
-    let p0 = int p.[i - step]
-    let q0 = int p.[i]
-    let q1 = int p.[i + step]
-    abs (p1 - p0) > thresh || abs (q1 - q0) > thresh
-
-let inline private needsFilter (p: byte[]) (i: int) (step: int) (t: int) =
-    let p1 = int p.[i - 2 * step]
-    let p0 = int p.[i - step]
-    let q0 = int p.[i]
-    let q1 = int p.[i + step]
-    4 * abs (p0 - q0) + abs (p1 - q1) <= t
-
-let private needsFilter2 (p: byte[]) (i: int) (step: int) (t: int) (it: int) =
-    let p3 = int p.[i - 4 * step]
-    let p2 = int p.[i - 3 * step]
-    let p1 = int p.[i - 2 * step]
-    let p0 = int p.[i - step]
-    let q0 = int p.[i]
-    let q1 = int p.[i + step]
-    let q2 = int p.[i + 2 * step]
-    let q3 = int p.[i + 3 * step]
-    if 4 * abs (p0 - q0) + abs (p1 - q1) > t then false
-    else
-        abs (p3 - p2) <= it && abs (p2 - p1) <= it && abs (p1 - p0) <= it
-        && abs (q3 - q2) <= it && abs (q2 - q1) <= it && abs (q1 - q0) <= it
+let inline private clip1 (v: int) = if v &&& ~~~0xff = 0 then v elif v < 0 then 0 else 255
+let inline private iabs (v: int) = if v < 0 then -v else v
 
 /// SimpleVFilter16 (step = stride, along = 1) / SimpleHFilter16 (step = 1, along = stride).
+[<MethodImpl(MethodImplOptions.AggressiveOptimization)>]
 let private simpleFilter16 (p: byte[]) (i: int) (step: int) (along: int) (thresh: int) =
     let thresh2 = 2 * thresh + 1
-    for k in 0 .. 15 do
-        let o = i + k * along
-        if needsFilter p o step thresh2 then doFilter2 p o step
+    let mutable o = i
+    for _ in 0 .. 15 do
+        let p1 = int p.[o - 2 * step]
+        let p0 = int p.[o - step]
+        let q0 = int p.[o]
+        let q1 = int p.[o + step]
+        if 4 * iabs (p0 - q0) + iabs (p1 - q1) <= thresh2 then
+            let a = 3 * (q0 - p0) + sclip1 (p1 - q1)
+            let a1 = sclip2 ((a + 4) >>> 3)
+            let a2 = sclip2 ((a + 3) >>> 3)
+            p.[o - step] <- byte (clip1 (p0 + a2))
+            p.[o] <- byte (clip1 (q0 - a1))
+        o <- o + along
 
-let private filterLoop26 (p: byte[]) (i: int) (hstride: int) (vstride: int) (size: int) (thresh: int) (ithresh: int) (hevThresh: int) =
+/// FilterLoop26 (macroblock edges) when strong = true, FilterLoop24 (inner edges) otherwise.
+[<MethodImpl(MethodImplOptions.AggressiveOptimization)>]
+let private filterLoop (strong: bool) (p: byte[]) (i: int) (hstride: int) (vstride: int) (size: int)
+                       (thresh: int) (it: int) (hevThresh: int) =
     let thresh2 = 2 * thresh + 1
-    for k in 0 .. size - 1 do
-        let o = i + k * vstride
-        if needsFilter2 p o hstride thresh2 ithresh then
-            if hev p o hstride hevThresh then doFilter2 p o hstride
-            else doFilter6 p o hstride
+    let mutable o = i
+    for _ in 0 .. size - 1 do
+        let p1 = int p.[o - 2 * hstride]
+        let p0 = int p.[o - hstride]
+        let q0 = int p.[o]
+        let q1 = int p.[o + hstride]
+        if 4 * iabs (p0 - q0) + iabs (p1 - q1) <= thresh2 then
+            let p3 = int p.[o - 4 * hstride]
+            let p2 = int p.[o - 3 * hstride]
+            let q2 = int p.[o + 2 * hstride]
+            let q3 = int p.[o + 3 * hstride]
+            if iabs (p3 - p2) <= it && iabs (p2 - p1) <= it && iabs (p1 - p0) <= it
+               && iabs (q3 - q2) <= it && iabs (q2 - q1) <= it && iabs (q1 - q0) <= it then
+                if iabs (p1 - p0) > hevThresh || iabs (q1 - q0) > hevThresh then
+                    // DoFilter2
+                    let a = 3 * (q0 - p0) + sclip1 (p1 - q1)
+                    let a1 = sclip2 ((a + 4) >>> 3)
+                    let a2 = sclip2 ((a + 3) >>> 3)
+                    p.[o - hstride] <- byte (clip1 (p0 + a2))
+                    p.[o] <- byte (clip1 (q0 - a1))
+                elif strong then
+                    // DoFilter6
+                    let a = sclip1 (3 * (q0 - p0) + sclip1 (p1 - q1))
+                    let a1 = (27 * a + 63) >>> 7
+                    let a2 = (18 * a + 63) >>> 7
+                    let a3 = (9 * a + 63) >>> 7
+                    p.[o - 3 * hstride] <- byte (clip1 (p2 + a3))
+                    p.[o - 2 * hstride] <- byte (clip1 (p1 + a2))
+                    p.[o - hstride] <- byte (clip1 (p0 + a1))
+                    p.[o] <- byte (clip1 (q0 - a1))
+                    p.[o + hstride] <- byte (clip1 (q1 - a2))
+                    p.[o + 2 * hstride] <- byte (clip1 (q2 - a3))
+                else
+                    // DoFilter4
+                    let a = 3 * (q0 - p0)
+                    let a1 = sclip2 ((a + 4) >>> 3)
+                    let a2 = sclip2 ((a + 3) >>> 3)
+                    let a3 = (a1 + 1) >>> 1
+                    p.[o - 2 * hstride] <- byte (clip1 (p1 + a3))
+                    p.[o - hstride] <- byte (clip1 (p0 + a2))
+                    p.[o] <- byte (clip1 (q0 - a1))
+                    p.[o + hstride] <- byte (clip1 (q1 - a3))
+        o <- o + vstride
 
-let private filterLoop24 (p: byte[]) (i: int) (hstride: int) (vstride: int) (size: int) (thresh: int) (ithresh: int) (hevThresh: int) =
-    let thresh2 = 2 * thresh + 1
-    for k in 0 .. size - 1 do
-        let o = i + k * vstride
-        if needsFilter2 p o hstride thresh2 ithresh then
-            if hev p o hstride hevThresh then doFilter2 p o hstride
-            else doFilter4 p o hstride
+
+#if !FABLE_COMPILER
+/// Vector twins of the filters across a horizontal edge (the samples of one edge are
+/// contiguous): 8 positions at a time in 16-bit lanes. Same integer arithmetic as the
+/// scalar code, so the output is identical.
+module private VFilter =
+    open System
+    open System.Runtime.Intrinsics
+
+    let enabled = Vector128.IsHardwareAccelerated
+
+    let inline load (p: byte[]) (off: int) : Vector128<int16> =
+        let v = Vector64.Create<byte>(ReadOnlySpan<byte>(p, off, 8))
+        Vector128.WidenLower(Vector128.Create(v, Vector64<byte>.Zero)).AsInt16()
+
+    let inline store (p: byte[]) (off: int) (v: Vector128<int16>) =
+        let c = Vector128.Min(Vector128.Max(v, Vector128<int16>.Zero), Vector128.Create(255s))
+        Vector128.Narrow(c.AsUInt16(), c.AsUInt16()).GetLower().CopyTo(Span<byte>(p, off, 8))
+
+    let inline clampV (lo: int16) (hi: int16) (v: Vector128<int16>) =
+        Vector128.Min(Vector128.Max(v, Vector128.Create lo), Vector128.Create hi)
+
+    let inline sra (v: Vector128<int16>) (n: int) = Vector128.ShiftRightArithmetic(v, n)
+
+    /// filterLoop with hstride = stride and vstride = 1, for `size` (8 or 16) positions.
+    let filterLoop (strong: bool) (p: byte[]) (i: int) (stride: int) (size: int) (thresh: int) (it: int) (hevThresh: int) =
+        let t2 = Vector128.Create(int16 (2 * thresh + 1))
+        let itv = Vector128.Create(int16 it)
+        let hevv = Vector128.Create(int16 hevThresh)
+        let three = Vector128.Create 3s
+        let mutable o = i
+        for _ in 0 .. (size >>> 3) - 1 do
+            let p3 = load p (o - 4 * stride)
+            let p2 = load p (o - 3 * stride)
+            let p1 = load p (o - 2 * stride)
+            let p0 = load p (o - stride)
+            let q0 = load p o
+            let q1 = load p (o + stride)
+            let q2 = load p (o + 2 * stride)
+            let q3 = load p (o + 3 * stride)
+            let ap1p0 = Vector128.Abs(p1 - p0)
+            let aq1q0 = Vector128.Abs(q1 - q0)
+            let m =
+                Vector128.LessThanOrEqual(Vector128.Abs(p0 - q0) * Vector128.Create 4s + Vector128.Abs(p1 - q1), t2)
+                &&& Vector128.LessThanOrEqual(Vector128.Abs(p3 - p2), itv)
+                &&& Vector128.LessThanOrEqual(Vector128.Abs(p2 - p1), itv)
+                &&& Vector128.LessThanOrEqual(ap1p0, itv)
+                &&& Vector128.LessThanOrEqual(Vector128.Abs(q3 - q2), itv)
+                &&& Vector128.LessThanOrEqual(Vector128.Abs(q2 - q1), itv)
+                &&& Vector128.LessThanOrEqual(aq1q0, itv)
+            if Vector128.ExtractMostSignificantBits(m) <> 0u then
+                let hev = Vector128.GreaterThan(ap1p0, hevv) ||| Vector128.GreaterThan(aq1q0, hevv)
+                let mHev = m &&& hev
+                let mNot = Vector128.AndNot(m, hev)
+                // DoFilter2 (hev lanes)
+                let sp1q1 = clampV (-128s) 127s (p1 - q1)
+                let a = (q0 - p0) * three + sp1q1
+                let f2a1 = clampV (-16s) 15s (sra (a + Vector128.Create 4s) 3)
+                let f2a2 = clampV (-16s) 15s (sra (a + three) 3)
+                let mutable np0 = Vector128.ConditionalSelect(mHev, p0 + f2a2, p0)
+                let mutable nq0 = Vector128.ConditionalSelect(mHev, q0 - f2a1, q0)
+                if strong then
+                    let a6 = clampV (-128s) 127s a
+                    let a1 = sra (a6 * Vector128.Create 27s + Vector128.Create 63s) 7
+                    let a2 = sra (a6 * Vector128.Create 18s + Vector128.Create 63s) 7
+                    let a3 = sra (a6 * Vector128.Create 9s + Vector128.Create 63s) 7
+                    np0 <- Vector128.ConditionalSelect(mNot, p0 + a1, np0)
+                    nq0 <- Vector128.ConditionalSelect(mNot, q0 - a1, nq0)
+                    store p (o - 3 * stride) (Vector128.ConditionalSelect(mNot, p2 + a3, p2))
+                    store p (o - 2 * stride) (Vector128.ConditionalSelect(mNot, p1 + a2, p1))
+                    store p (o + stride) (Vector128.ConditionalSelect(mNot, q1 - a2, q1))
+                    store p (o + 2 * stride) (Vector128.ConditionalSelect(mNot, q2 - a3, q2))
+                else
+                    let a4 = (q0 - p0) * three
+                    let a1 = clampV (-16s) 15s (sra (a4 + Vector128.Create 4s) 3)
+                    let a2 = clampV (-16s) 15s (sra (a4 + three) 3)
+                    let a3 = sra (a1 + Vector128.Create 1s) 1
+                    np0 <- Vector128.ConditionalSelect(mNot, p0 + a2, np0)
+                    nq0 <- Vector128.ConditionalSelect(mNot, q0 - a1, nq0)
+                    store p (o - 2 * stride) (Vector128.ConditionalSelect(mNot, p1 + a3, p1))
+                    store p (o + stride) (Vector128.ConditionalSelect(mNot, q1 - a3, q1))
+                store p (o - stride) np0
+                store p o nq0
+            o <- o + 8
+
+    /// SimpleVFilter16.
+    let simpleFilter16 (p: byte[]) (i: int) (stride: int) (thresh: int) =
+        let t2 = Vector128.Create(int16 (2 * thresh + 1))
+        let three = Vector128.Create 3s
+        let mutable o = i
+        for _ in 0 .. 1 do
+            let p1 = load p (o - 2 * stride)
+            let p0 = load p (o - stride)
+            let q0 = load p o
+            let q1 = load p (o + stride)
+            let m = Vector128.LessThanOrEqual(Vector128.Abs(p0 - q0) * Vector128.Create 4s + Vector128.Abs(p1 - q1), t2)
+            if Vector128.ExtractMostSignificantBits(m) <> 0u then
+                let a = (q0 - p0) * three + clampV (-128s) 127s (p1 - q1)
+                let a1 = clampV (-16s) 15s (sra (a + Vector128.Create 4s) 3)
+                let a2 = clampV (-16s) 15s (sra (a + three) 3)
+                store p (o - stride) (Vector128.ConditionalSelect(m, p0 + a2, p0))
+                store p o (Vector128.ConditionalSelect(m, q0 - a1, q0))
+            o <- o + 8
+
+    /// Filters across a vertical edge: the 8 x 8 neighbourhood is transposed into
+    /// `scratch` (64 bytes), filtered as a horizontal edge, and written back.
+    let filterLoopH (scratch: byte[]) (strong: bool) (p: byte[]) (i: int) (stride: int) (size: int) (thresh: int) (it: int) (hevThresh: int) =
+        let mutable o = i
+        for _ in 0 .. (size >>> 3) - 1 do
+            for r in 0 .. 7 do
+                let row = o + r * stride - 4
+                for c in 0 .. 7 do
+                    scratch.[c * 8 + r] <- p.[row + c]
+            filterLoop strong scratch 32 8 8 thresh it hevThresh
+            for r in 0 .. 7 do
+                let row = o + r * stride - 4
+                for c in 1 .. 6 do
+                    p.[row + c] <- scratch.[c * 8 + r]
+            o <- o + 8 * stride
+
+    /// SimpleHFilter16 through a 4 x 16 transposition.
+    let simpleFilterH (scratch: byte[]) (p: byte[]) (i: int) (stride: int) (thresh: int) =
+        for r in 0 .. 15 do
+            let row = i + r * stride - 2
+            for c in 0 .. 3 do
+                scratch.[c * 16 + r] <- p.[row + c]
+        simpleFilter16 scratch 32 16 thresh
+        for r in 0 .. 15 do
+            let row = i + r * stride - 2
+            p.[row + 1] <- scratch.[16 + r]
+            p.[row + 2] <- scratch.[32 + r]
+#endif
+
+/// Filters across a horizontal edge (step = stride): vector path when enabled.
+let private filterLoopV (strong: bool) (p: byte[]) (i: int) (stride: int) (size: int) (thresh: int) (it: int) (hevThresh: int) =
+#if !FABLE_COMPILER
+    if VFilter.enabled && Simd.enabled () then VFilter.filterLoop strong p i stride size thresh it hevThresh
+    else
+#endif
+    filterLoop strong p i stride 1 size thresh it hevThresh
+
+let private simpleFilterV (p: byte[]) (i: int) (stride: int) (thresh: int) =
+#if !FABLE_COMPILER
+    if VFilter.enabled && Simd.enabled () then VFilter.simpleFilter16 p i stride thresh
+    else
+#endif
+    simpleFilter16 p i stride 1 thresh
+
+/// Filters across a vertical edge (step = 1).
+let private filterLoopH (scratch: byte[]) (strong: bool) (p: byte[]) (i: int) (stride: int) (size: int) (thresh: int) (it: int) (hevThresh: int) =
+#if !FABLE_COMPILER
+    if VFilter.enabled && Simd.enabled () then VFilter.filterLoopH scratch strong p i stride size thresh it hevThresh
+    else
+#endif
+    filterLoop strong p i 1 stride size thresh it hevThresh
+
+let private simpleFilterH (scratch: byte[]) (p: byte[]) (i: int) (stride: int) (thresh: int) =
+#if !FABLE_COMPILER
+    if VFilter.enabled && Simd.enabled () then VFilter.simpleFilterH scratch p i stride thresh
+    else
+#endif
+    simpleFilter16 p i 1 stride thresh
+
+/// Copy n (8 or 16) bytes; one vector move when the fast paths are on.
+let inline private copyBytes (src: byte[]) (si: int) (dst: byte[]) (di: int) (n: int) =
+#if !FABLE_COMPILER
+    if Simd.enabled () then
+        if n = 16 then System.Runtime.Intrinsics.Vector128.CopyTo(System.Runtime.Intrinsics.Vector128.Create(src, si), dst, di)
+        else System.Runtime.Intrinsics.Vector64.CopyTo(System.Runtime.Intrinsics.Vector64.Create(src, si), dst, di)
+    else
+#endif
+    System.Array.Copy(src, si, dst, di, n)
 
 // ---------------------------------------------------------------------------------
 // The decoder.
@@ -900,8 +1057,59 @@ type private Segment =
 
 let inline private clipQ (v: int) (m: int) = if v < 0 then 0 elif v > m then m else v
 
+[<MethodImpl(MethodImplOptions.AggressiveOptimization)>]
+// GetCoeffs: returns the index after the last non-zero coefficient.
+let private getCoeffs (proba: int[]) (bandOff: int[]) (tbr: BoolDecoder) (t: int) (ctxNz: int) (dqDc: int) (dqAc: int) (n0: int) (out: int[]) (outOff: int) =
+    let bands = t * 17
+    let mutable n = n0
+    let mutable pp = bandOff.[bands + n] + ctxNz * 11
+    let mutable result = -1
+    while result < 0 && n < 16 do
+        if tbr.GetBit proba.[pp] = 0 then result <- n
+        else
+            let mutable zeroRun = true
+            while zeroRun && tbr.GetBit proba.[pp + 1] = 0 do
+                n <- n + 1
+                pp <- bandOff.[bands + n]
+                if n = 16 then
+                    zeroRun <- false
+                    result <- 16
+            if result < 0 then
+                let pCtx = bandOff.[bands + n + 1]
+                let mutable v = 0
+                if tbr.GetBit proba.[pp + 2] = 0 then
+                    v <- 1
+                    pp <- pCtx + 11
+                else
+                    // GetLargeValue
+                    if tbr.GetBit proba.[pp + 3] = 0 then
+                        if tbr.GetBit proba.[pp + 4] = 0 then v <- 2
+                        else v <- 3 + tbr.GetBit proba.[pp + 5]
+                    else
+                        if tbr.GetBit proba.[pp + 6] = 0 then
+                            if tbr.GetBit proba.[pp + 7] = 0 then v <- 5 + tbr.GetBit 159
+                            else
+                                v <- 7 + 2 * tbr.GetBit 165
+                                v <- v + tbr.GetBit 145
+                        else
+                            let bit1 = tbr.GetBit proba.[pp + 8]
+                            let bit0 = tbr.GetBit proba.[pp + 9 + bit1]
+                            let cat = 2 * bit1 + bit0
+                            let tab = kCat3456.[cat]
+                            let mutable vv = 0
+                            for k in 0 .. tab.Length - 1 do
+                                vv <- vv + vv + tbr.GetBit tab.[k]
+                            v <- vv + 3 + (8 <<< cat)
+                    pp <- pCtx + 22
+                let q = if n > 0 then dqAc else dqDc
+                out.[outOff + kZigzag.[n]] <- wrap16 (tbr.GetSigned v * q)
+                n <- n + 1
+    if result < 0 then 16 else result
+
+
 /// Decode the planes of a VP8 key frame in data[start .. fin). Returns Y, U, V planes,
 /// their strides, the size and the number of complete macroblock rows.
+[<MethodImpl(MethodImplOptions.AggressiveOptimization)>]
 let private decodePlanes (data: byte[]) (start: int) (fin: int) (ctx: DecodeContext) =
     let size = fin - start
     if size < 4 then truncated ()
@@ -1025,6 +1233,7 @@ let private decodePlanes (data: byte[]) (start: int) (fin: int) (ctx: DecodeCont
                           HevThresh = if lvl >= 40 then 2 elif lvl >= 15 then 1 else 0 }
                 else fstrengths.[s * 2 + i4x4] <- { noFilter with Inner = (i4x4 = 1) }
 
+    let fstrengthsInner = fstrengths |> Array.map (fun f -> { f with Inner = true })
     // Frame buffers.
     let mbW = (width + 15) >>> 4
     let mbH = (height + 15) >>> 4
@@ -1050,57 +1259,10 @@ let private decodePlanes (data: byte[]) (start: int) (fin: int) (ctx: DecodeCont
     let mbUvMode = Array.zeroCreate mbW
     let finfo = Array.create mbW noFilter
     let yuvB = Array.zeroCreate 832
+    let scratch : byte[] = Array.zeroCreate 64
     let coeffs = Array.zeroCreate 384
     let dc = Array.zeroCreate 16
     let tmp = Array.zeroCreate 16
-
-    // GetCoeffs: returns the index after the last non-zero coefficient.
-    let getCoeffs (tbr: BoolDecoder) (t: int) (ctxNz: int) (dqDc: int) (dqAc: int) (n0: int) (out: int[]) (outOff: int) =
-        let bands = t * 17
-        let mutable n = n0
-        let mutable pp = bandOff.[bands + n] + ctxNz * 11
-        let mutable result = -1
-        while result < 0 && n < 16 do
-            if tbr.GetBit proba.[pp] = 0 then result <- n
-            else
-                let mutable zeroRun = true
-                while zeroRun && tbr.GetBit proba.[pp + 1] = 0 do
-                    n <- n + 1
-                    pp <- bandOff.[bands + n]
-                    if n = 16 then
-                        zeroRun <- false
-                        result <- 16
-                if result < 0 then
-                    let pCtx = bandOff.[bands + n + 1]
-                    let mutable v = 0
-                    if tbr.GetBit proba.[pp + 2] = 0 then
-                        v <- 1
-                        pp <- pCtx + 11
-                    else
-                        // GetLargeValue
-                        if tbr.GetBit proba.[pp + 3] = 0 then
-                            if tbr.GetBit proba.[pp + 4] = 0 then v <- 2
-                            else v <- 3 + tbr.GetBit proba.[pp + 5]
-                        else
-                            if tbr.GetBit proba.[pp + 6] = 0 then
-                                if tbr.GetBit proba.[pp + 7] = 0 then v <- 5 + tbr.GetBit 159
-                                else
-                                    v <- 7 + 2 * tbr.GetBit 165
-                                    v <- v + tbr.GetBit 145
-                            else
-                                let bit1 = tbr.GetBit proba.[pp + 8]
-                                let bit0 = tbr.GetBit proba.[pp + 9 + bit1]
-                                let cat = 2 * bit1 + bit0
-                                let tab = kCat3456.[cat]
-                                let mutable vv = 0
-                                for k in 0 .. tab.Length - 1 do
-                                    vv <- vv + vv + tbr.GetBit tab.[k]
-                                v <- vv + 3 + (8 <<< cat)
-                        pp <- pCtx + 22
-                    let q = if n > 0 then dqAc else dqDc
-                    out.[outOff + kZigzag.[n]] <- wrap16 (tbr.GetSigned v * q)
-                    n <- n + 1
-        if result < 0 then 16 else result
 
     let mutable rowsDone = 0
     let mutable stop = false
@@ -1172,13 +1334,13 @@ let private decodePlanes (data: byte[]) (start: int) (fin: int) (ctx: DecodeCont
             let mutable nonZeroUv = 0u
             let mutable skip = if useSkipProba then mbSkip.[mbX] <> 0 else false
             if not skip then
-                System.Array.Clear(coeffs, 0, 384)
+                Array.fill coeffs 0 384 0
                 let mutable first = 0
                 let mutable acType = 3
                 if not i4x4 then
-                    System.Array.Clear(dc, 0, 16)
+                    Array.fill dc 0 16 0
                     let c = nzDcTop.[mbX] + nzDcLeft
-                    let nz = getCoeffs tbr 1 c dqm.[q + 2] dqm.[q + 3] 0 dc 0
+                    let nz = getCoeffs proba bandOff tbr 1 c dqm.[q + 2] dqm.[q + 3] 0 dc 0
                     let f = if nz > 0 then 1 else 0
                     nzDcTop.[mbX] <- f
                     nzDcLeft <- f
@@ -1197,7 +1359,7 @@ let private decodePlanes (data: byte[]) (start: int) (fin: int) (ctx: DecodeCont
                     let mutable nzCoeffs = 0u
                     for _ in 0 .. 3 do
                         let c = l + (tnz &&& 1)
-                        let nz = getCoeffs tbr acType c dqm.[q] dqm.[q + 1] first coeffs dst
+                        let nz = getCoeffs proba bandOff tbr acType c dqm.[q] dqm.[q + 1] first coeffs dst
                         l <- if nz > first then 1 else 0
                         tnz <- (tnz >>> 1) ||| (l <<< 7)
                         nzCoeffs <- (nzCoeffs <<< 2) ||| (if nz > 3 then 3u elif nz > 1 then 2u elif coeffs.[dst] <> 0 then 1u else 0u)
@@ -1216,7 +1378,7 @@ let private decodePlanes (data: byte[]) (start: int) (fin: int) (ctx: DecodeCont
                         let mutable l = lnz &&& 1
                         for _ in 0 .. 1 do
                             let c = l + (tnz &&& 1)
-                            let nz = getCoeffs tbr 2 c dqm.[q + 4] dqm.[q + 5] 0 coeffs dst
+                            let nz = getCoeffs proba bandOff tbr 2 c dqm.[q + 4] dqm.[q + 5] 0 coeffs dst
                             l <- if nz > 0 then 1 else 0
                             tnz <- (tnz >>> 1) ||| (l <<< 3)
                             nzCoeffs <- (nzCoeffs <<< 2) ||| (if nz > 3 then 3u elif nz > 1 then 2u elif coeffs.[dst] <> 0 then 1u else 0u)
@@ -1236,21 +1398,33 @@ let private decodePlanes (data: byte[]) (start: int) (fin: int) (ctx: DecodeCont
                     nzDcTop.[mbX] <- 0
                     nzDcLeft <- 0
             if filterType > 0 then
-                let fi = fstrengths.[segment * 2 + (if i4x4 then 1 else 0)]
-                finfo.[mbX] <- if not skip && not fi.Inner then { fi with Inner = true } else fi
+                let k = segment * 2 + (if i4x4 then 1 else 0)
+                finfo.[mbX] <- if skip then fstrengths.[k] else fstrengthsInner.[k]
             if tbr.Eof then stop <- true
             else
             // Reconstruct this macroblock.
             if mbX > 0 then
                 for j in -1 .. 15 do
-                    System.Array.Copy(yuvB, YOff + j * BPS + 12, yuvB, YOff + j * BPS - 4, 4)
+                    let o = YOff + j * BPS
+                    yuvB.[o - 4] <- yuvB.[o + 12]
+                    yuvB.[o - 3] <- yuvB.[o + 13]
+                    yuvB.[o - 2] <- yuvB.[o + 14]
+                    yuvB.[o - 1] <- yuvB.[o + 15]
                 for j in -1 .. 7 do
-                    System.Array.Copy(yuvB, UOff + j * BPS + 4, yuvB, UOff + j * BPS - 4, 4)
-                    System.Array.Copy(yuvB, VOff + j * BPS + 4, yuvB, VOff + j * BPS - 4, 4)
+                    let o = UOff + j * BPS
+                    yuvB.[o - 4] <- yuvB.[o + 4]
+                    yuvB.[o - 3] <- yuvB.[o + 5]
+                    yuvB.[o - 2] <- yuvB.[o + 6]
+                    yuvB.[o - 1] <- yuvB.[o + 7]
+                    let o = VOff + j * BPS
+                    yuvB.[o - 4] <- yuvB.[o + 4]
+                    yuvB.[o - 3] <- yuvB.[o + 5]
+                    yuvB.[o - 2] <- yuvB.[o + 6]
+                    yuvB.[o - 1] <- yuvB.[o + 7]
             if mbY > 0 then
-                System.Array.Copy(topY, mbX * 16, yuvB, YOff - BPS, 16)
-                System.Array.Copy(topU, mbX * 8, yuvB, UOff - BPS, 8)
-                System.Array.Copy(topV, mbX * 8, yuvB, VOff - BPS, 8)
+                copyBytes topY (mbX * 16) yuvB (YOff - BPS) 16
+                copyBytes topU (mbX * 8) yuvB (UOff - BPS) 8
+                copyBytes topV (mbX * 8) yuvB (VOff - BPS) 8
             let mutable bitsY = nonZeroY
             if i4x4 then
                 let tr = YOff - BPS + 16
@@ -1260,9 +1434,11 @@ let private decodePlanes (data: byte[]) (start: int) (fin: int) (ctx: DecodeCont
                         for k in 0 .. 3 do
                             yuvB.[tr + k] <- v
                     else
-                        System.Array.Copy(topY, mbX * 16 + 16, yuvB, tr, 4)
+                        for k in 0 .. 3 do
+                            yuvB.[tr + k] <- topY.[mbX * 16 + 16 + k]
                 for r in 1 .. 3 do
-                    System.Array.Copy(yuvB, tr, yuvB, tr + r * 4 * BPS, 4)
+                    for k in 0 .. 3 do
+                        yuvB.[tr + r * 4 * BPS + k] <- yuvB.[tr + k]
                 for n in 0 .. 15 do
                     let o = YOff + (n &&& 3) * 4 + (n >>> 2) * 4 * BPS
                     predLuma4 mbModes.[16 * mbX + n] yuvB o
@@ -1310,17 +1486,17 @@ let private decodePlanes (data: byte[]) (start: int) (fin: int) (ctx: DecodeCont
             doUv nonZeroUv 256 UOff
             doUv (nonZeroUv >>> 8) 320 VOff
             if mbY < mbH - 1 then
-                System.Array.Copy(yuvB, YOff + 15 * BPS, topY, mbX * 16, 16)
-                System.Array.Copy(yuvB, UOff + 7 * BPS, topU, mbX * 8, 8)
-                System.Array.Copy(yuvB, VOff + 7 * BPS, topV, mbX * 8, 8)
+                copyBytes yuvB (YOff + 15 * BPS) topY (mbX * 16) 16
+                copyBytes yuvB (UOff + 7 * BPS) topU (mbX * 8) 8
+                copyBytes yuvB (VOff + 7 * BPS) topV (mbX * 8) 8
             // Store into the planes.
             let yo = mbY * 16 * yStride + mbX * 16
             for j in 0 .. 15 do
-                System.Array.Copy(yuvB, YOff + j * BPS, yPlane, yo + j * yStride, 16)
+                copyBytes yuvB (YOff + j * BPS) yPlane (yo + j * yStride) 16
             let uo = mbY * 8 * uvStride + mbX * 8
             for j in 0 .. 7 do
-                System.Array.Copy(yuvB, UOff + j * BPS, uPlane, uo + j * uvStride, 8)
-                System.Array.Copy(yuvB, VOff + j * BPS, vPlane, uo + j * uvStride, 8)
+                copyBytes yuvB (UOff + j * BPS) uPlane (uo + j * uvStride) 8
+                copyBytes yuvB (VOff + j * BPS) vPlane (uo + j * uvStride) 8
             mbX <- mbX + 1
         if not stop then
             // Initialise the left context for the next row (VP8InitScanline).
@@ -1336,36 +1512,36 @@ let private decodePlanes (data: byte[]) (start: int) (fin: int) (ctx: DecodeCont
                     if limit > 0 then
                         let yo = mbY * 16 * yStride + mbX * 16
                         if filterType = 1 then
-                            if mbX > 0 then simpleFilter16 yPlane yo 1 yStride (limit + 4)
+                            if mbX > 0 then simpleFilterH scratch yPlane yo yStride (limit + 4)
                             if f.Inner then
                                 for k in 1 .. 3 do
-                                    simpleFilter16 yPlane (yo + 4 * k) 1 yStride limit
-                            if mbY > 0 then simpleFilter16 yPlane yo yStride 1 (limit + 4)
+                                    simpleFilterH scratch yPlane (yo + 4 * k) yStride limit
+                            if mbY > 0 then simpleFilterV yPlane yo yStride (limit + 4)
                             if f.Inner then
                                 for k in 1 .. 3 do
-                                    simpleFilter16 yPlane (yo + 4 * k * yStride) yStride 1 limit
+                                    simpleFilterV yPlane (yo + 4 * k * yStride) yStride limit
                         else
                             let uo = mbY * 8 * uvStride + mbX * 8
                             let il = f.ILevel
                             let ht = f.HevThresh
                             if mbX > 0 then
-                                filterLoop26 yPlane yo 1 yStride 16 (limit + 4) il ht
-                                filterLoop26 uPlane uo 1 uvStride 8 (limit + 4) il ht
-                                filterLoop26 vPlane uo 1 uvStride 8 (limit + 4) il ht
+                                filterLoopH scratch true yPlane yo yStride 16 (limit + 4) il ht
+                                filterLoopH scratch true uPlane uo uvStride 8 (limit + 4) il ht
+                                filterLoopH scratch true vPlane uo uvStride 8 (limit + 4) il ht
                             if f.Inner then
                                 for k in 1 .. 3 do
-                                    filterLoop24 yPlane (yo + 4 * k) 1 yStride 16 limit il ht
-                                filterLoop24 uPlane (uo + 4) 1 uvStride 8 limit il ht
-                                filterLoop24 vPlane (uo + 4) 1 uvStride 8 limit il ht
+                                    filterLoopH scratch false yPlane (yo + 4 * k) yStride 16 limit il ht
+                                filterLoopH scratch false uPlane (uo + 4) uvStride 8 limit il ht
+                                filterLoopH scratch false vPlane (uo + 4) uvStride 8 limit il ht
                             if mbY > 0 then
-                                filterLoop26 yPlane yo yStride 1 16 (limit + 4) il ht
-                                filterLoop26 uPlane uo uvStride 1 8 (limit + 4) il ht
-                                filterLoop26 vPlane uo uvStride 1 8 (limit + 4) il ht
+                                filterLoopV true yPlane yo yStride 16 (limit + 4) il ht
+                                filterLoopV true uPlane uo uvStride 8 (limit + 4) il ht
+                                filterLoopV true vPlane uo uvStride 8 (limit + 4) il ht
                             if f.Inner then
                                 for k in 1 .. 3 do
-                                    filterLoop24 yPlane (yo + 4 * k * yStride) yStride 1 16 limit il ht
-                                filterLoop24 uPlane (uo + 4 * uvStride) uvStride 1 8 limit il ht
-                                filterLoop24 vPlane (uo + 4 * uvStride) uvStride 1 8 limit il ht
+                                    filterLoopV false yPlane (yo + 4 * k * yStride) yStride 16 limit il ht
+                                filterLoopV false uPlane (uo + 4 * uvStride) uvStride 8 limit il ht
+                                filterLoopV false vPlane (uo + 4 * uvStride) uvStride 8 limit il ht
             rowsDone <- mbY + 1
             mbY <- mbY + 1
     ctx.Release(int64 (yStride + 2 * uvStride + 12 * mbW))
@@ -1374,80 +1550,108 @@ let private decodePlanes (data: byte[]) (start: int) (fin: int) (ctx: DecodeCont
 // ---------------------------------------------------------------------------------
 // YUV -> RGB with fancy upsampling (upsampling.c, yuv.h).
 
-let inline private mulHi (v: int) (coeff: int) = (v * coeff) >>> 8
+/// Chroma of one output row, upsampled to full width (UPSAMPLE_FUNC): `near` is the chroma
+/// row weighted 3, `far` the one weighted 1.
+[<MethodImpl(MethodImplOptions.AggressiveOptimization)>]
+let private upsampleChroma (plane: byte[]) (near: int) (far: int) (len: int) (out: int[]) =
+    let lastPair = (len - 1) >>> 1
+    let mutable tl = int plane.[far]
+    let mutable l = int plane.[near]
+    out.[0] <- (3 * l + tl + 2) >>> 2
+    for x in 1 .. lastPair do
+        let t = int plane.[far + x]
+        let u = int plane.[near + x]
+        let avg = tl + t + l + u + 8
+        let d12 = (avg + 2 * (t + l)) >>> 3
+        let d03 = (avg + 2 * (tl + u)) >>> 3
+        out.[2 * x - 1] <- (d03 + l) >>> 1
+        out.[2 * x] <- (d12 + u) >>> 1
+        tl <- t
+        l <- u
+    if len &&& 1 = 0 then out.[len - 1] <- (3 * l + tl + 2) >>> 2
+
 let inline private clip8yuv (v: int) = if v &&& ~~~16383 = 0 then v >>> 6 elif v < 0 then 0 else 255
 
-let inline private yuvToArgb (y: int) (u: int) (v: int) (a: uint32) : uint32 =
-    let yy = mulHi y 19077
-    let r = clip8yuv (yy + mulHi v 26149 - 14234)
-    let g = clip8yuv (yy - mulHi u 6419 - mulHi v 13320 + 8708)
-    let b = clip8yuv (yy + mulHi u 33050 - 17685)
-    (a <<< 24) ||| (uint32 r <<< 16) ||| (uint32 g <<< 8) ||| uint32 b
+/// VP8YUVToR/G/B for a row; alpha from `alpha` (or 0xff when null).
+[<MethodImpl(MethodImplOptions.AggressiveOptimization)>]
+let private convertRowScalar (yPlane: byte[]) (yOff: int) (u: int[]) (v: int[]) (alpha: byte[]) (aOff: int)
+                             (out: uint32[]) (outOff: int) (x0: int) (len: int) =
+    for x in x0 .. len - 1 do
+        let yy = (int yPlane.[yOff + x] * 19077) >>> 8
+        let uu = u.[x]
+        let vv = v.[x]
+        let r = clip8yuv (yy + ((vv * 26149) >>> 8) - 14234)
+        let g = clip8yuv (yy - ((uu * 6419) >>> 8) - ((vv * 13320) >>> 8) + 8708)
+        let b = clip8yuv (yy + ((uu * 33050) >>> 8) - 17685)
+        let a = if isNull alpha then 0xFFu else uint32 alpha.[aOff + x]
+        out.[outOff + x] <- (a <<< 24) ||| (uint32 r <<< 16) ||| (uint32 g <<< 8) ||| uint32 b
 
-/// One output row from luma row `yRow` and the chroma of rows `c0` (top) / `c1` (cur):
-/// `near` is the chroma row weighted 3, `far` weighted 1 (vertical interpolation).
-let private upsampleRow (yPlane: byte[]) (yRow: int) (uPlane: byte[]) (vPlane: byte[]) (near: int) (far: int)
-                        (len: int) (out: uint32[]) (outOff: int) =
-    // Vertically interpolated chroma at chroma column x: (3*near + far), and the
-    // horizontal step as libwebp: per pair of samples.
-    let lastPair = (len - 1) >>> 1
-    let mutable tlU = int uPlane.[far]
-    let mutable tlV = int vPlane.[far]
-    let mutable lU = int uPlane.[near]
-    let mutable lV = int vPlane.[near]
-    // In libwebp terms for the top row of a pair: tl = top (far for bottom), l = cur.
-    // Here "near" plays the role of the row being output's own weight-3 row.
-    let u0 = (3 * lU + tlU + 2) >>> 2
-    let v0 = (3 * lV + tlV + 2) >>> 2
-    out.[outOff] <- yuvToArgb (int yPlane.[yRow]) u0 v0 0xFFu
-    for x in 1 .. lastPair do
-        let tU = int uPlane.[far + x]
-        let tV = int vPlane.[far + x]
-        let uU = int uPlane.[near + x]
-        let uV = int vPlane.[near + x]
-        let avgU = tlU + tU + lU + uU + 8
-        let avgV = tlV + tV + lV + uV + 8
-        // diag_12 = (avg + 2*(t + l)) >> 3 ; diag_03 = (avg + 2*(tl + uv)) >> 3, with
-        // t/tl from the far row and l/uv from the near row.
-        let d12U = (avgU + 2 * (tU + lU)) >>> 3
-        let d12V = (avgV + 2 * (tV + lV)) >>> 3
-        let d03U = (avgU + 2 * (tlU + uU)) >>> 3
-        let d03V = (avgV + 2 * (tlV + uV)) >>> 3
-        let ua = (d03U + lU) >>> 1
-        let va = (d03V + lV) >>> 1
-        let ub = (d12U + uU) >>> 1
-        let vb = (d12V + uV) >>> 1
-        out.[outOff + 2 * x - 1] <- yuvToArgb (int yPlane.[yRow + 2 * x - 1]) ua va 0xFFu
-        out.[outOff + 2 * x] <- yuvToArgb (int yPlane.[yRow + 2 * x]) ub vb 0xFFu
-        tlU <- tU
-        tlV <- tV
-        lU <- uU
-        lV <- uV
-    if len &&& 1 = 0 then
-        let u1 = (3 * lU + tlU + 2) >>> 2
-        let v1 = (3 * lV + tlV + 2) >>> 2
-        out.[outOff + len - 1] <- yuvToArgb (int yPlane.[yRow + len - 1]) u1 v1 0xFFu
+#if !FABLE_COMPILER
+module private YuvSimd =
+    open System
+    open System.Runtime.Intrinsics
+
+    let enabled = Vector128.IsHardwareAccelerated
+
+    let inline clip (v: Vector128<int>) =
+        Vector128.Min(Vector128.Max(Vector128.ShiftRightArithmetic(v, 6), Vector128<int>.Zero), Vector128.Create 255)
+
+    [<MethodImpl(MethodImplOptions.AggressiveOptimization)>]
+    let convertRow (yPlane: byte[]) (yOff: int) (u: int[]) (v: int[]) (alpha: byte[]) (aOff: int)
+                   (out: uint32[]) (outOff: int) (len: int) =
+        let n4 = len &&& ~~~3
+        let alphaFF = Vector128.Create(0xFF000000u).AsInt32()
+        let mutable x = 0
+        while x < n4 do
+            let yb = Vector128.CreateScalar(BitConverter.ToInt32(yPlane, yOff + x)).AsByte()
+            let y4 = Vector128.WidenLower(Vector128.WidenLower(yb)).AsInt32()
+            let yy = Vector128.ShiftRightArithmetic(y4 * Vector128.Create 19077, 8)
+            let uu = Vector128.Create(u, x)
+            let vv = Vector128.Create(v, x)
+            let r = clip (yy + Vector128.ShiftRightArithmetic(vv * Vector128.Create 26149, 8) - Vector128.Create 14234)
+            let g = clip (yy - Vector128.ShiftRightArithmetic(uu * Vector128.Create 6419, 8)
+                          - Vector128.ShiftRightArithmetic(vv * Vector128.Create 13320, 8) + Vector128.Create 8708)
+            let b = clip (yy + Vector128.ShiftRightArithmetic(uu * Vector128.Create 33050, 8) - Vector128.Create 17685)
+            let a =
+                if isNull alpha then alphaFF
+                else
+                    let ab = Vector128.CreateScalar(BitConverter.ToInt32(alpha, aOff + x)).AsByte()
+                    Vector128.ShiftLeft(Vector128.WidenLower(Vector128.WidenLower(ab)).AsInt32(), 24)
+            let px = a ||| Vector128.ShiftLeft(r, 16) ||| Vector128.ShiftLeft(g, 8) ||| b
+            px.AsUInt32().CopyTo(out, outOff + x)
+            x <- x + 4
+        if n4 < len then
+            convertRowScalar yPlane yOff u v alpha aOff out outOff n4 len
+#endif
+
+let private convertRow (yPlane: byte[]) (yOff: int) (u: int[]) (v: int[]) (alpha: byte[]) (aOff: int)
+                       (out: uint32[]) (outOff: int) (len: int) =
+#if !FABLE_COMPILER
+    if YuvSimd.enabled && Simd.enabled () then YuvSimd.convertRow yPlane yOff u v alpha aOff out outOff len
+    else
+#endif
+    convertRowScalar yPlane yOff u v alpha aOff out outOff 0 len
 
 /// Decode a VP8 key frame in data[start .. fin) to straight ARGB. `alpha` (width*height
 /// bytes, or null for opaque) supplies the alpha channel.
+[<MethodImpl(MethodImplOptions.AggressiveOptimization)>]
 let decode (data: byte[]) (start: int) (fin: int) (alpha: byte[]) (ctx: DecodeContext) : LossyImage =
     let yPlane, uPlane, vPlane, yStride, uvStride, width, height, mbRows = decodePlanes data start fin ctx
     let rows = min height (mbRows * 16)
     if rows = 0 then truncated ()
     let px = ctx.AllocPixels(int64 width * int64 height)
+    let uRow = Array.zeroCreate width
+    let vRow = Array.zeroCreate width
     for y in 0 .. rows - 1 do
-        // Rows 2k-1 and 2k use chroma rows k-1 and k; the far row is the other one.
+        // Row 0 uses chroma row 0 alone; rows 2k-1 and 2k use chroma rows k-1 and k,
+        // weighted 3 for the nearer one; a last odd row uses its chroma row alone.
         let cy = y >>> 1
         let near, far =
             if y = 0 then 0, 0
-            elif y &&& 1 = 1 then
-                // top row of a pair: near = chroma row (y-1)/2, far = (y+1)/2 (if any)
-                let farRow = if y + 1 < rows then cy + 1 else cy
-                cy, farRow
+            elif y &&& 1 = 1 then cy, (if y + 1 < rows then cy + 1 else cy)
             else cy, cy - 1
-        upsampleRow yPlane (y * yStride) uPlane vPlane (near * uvStride) (far * uvStride) width px (y * width)
-    if not (isNull alpha) then
-        for i in 0 .. rows * width - 1 do
-            px.[i] <- (px.[i] &&& 0x00FFFFFFu) ||| (uint32 alpha.[i] <<< 24)
+        upsampleChroma uPlane (near * uvStride) (far * uvStride) width uRow
+        upsampleChroma vPlane (near * uvStride) (far * uvStride) width vRow
+        convertRow yPlane (y * yStride) uRow vRow alpha (y * width) px (y * width) width
     ctx.Release(int64 (yPlane.Length + uPlane.Length + vPlane.Length))
     { Width = width; Height = height; Pixels = px; Rows = rows }
