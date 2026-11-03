@@ -1153,6 +1153,61 @@ let private decodeState (data: byte[]) (start: int) (fin: int) (ctx: DecodeConte
     elif st.Comps |> Array.exists (fun c -> not c.Covered) then st.Partial <- true
     st
 
+// ---- .NET fast paths (System.Numerics.Vector), bit-exact twins of the portable code ----------
+
+#if !FABLE_COMPILER
+module private Fast =
+    open System.Numerics
+
+    /// YCbCr to opaque 0xAARRGGBB for x in [0, n): the arithmetic of Color.ycbcr (jdcolor.c's
+    /// tables are these products, rounded the same way). Returns how many pixels it did;
+    /// the caller finishes the row with the scalar code.
+    let ycbcrRow (y: byte[]) (yo: int) (cb: byte[]) (cbo: int) (cr: byte[]) (cro: int) (dst: uint32[]) (o: int) (n: int) : int =
+        let step = Vector<byte>.Count
+        let lanes = Vector<int>.Count
+        let c128 = Vector<int>(128)
+        let half = Vector<int>(32768)
+        let kr = Vector<int>(91881)
+        let kb = Vector<int>(116130)
+        let kgb = Vector<int>(-22554)
+        let kgr = Vector<int>(-46802)
+        let zero = Vector<int>.Zero
+        let c255 = Vector<int>(255)
+        let alpha = Vector<int>(0xFF000000 |> int)
+        let wy = Array.zeroCreate<Vector<int>> 4
+        let wb = Array.zeroCreate<Vector<int>> 4
+        let wr = Array.zeroCreate<Vector<int>> 4
+        let widen (v: Vector<byte>) (out: Vector<int>[]) =
+            let mutable lo = Vector<uint16>.Zero
+            let mutable hi = Vector<uint16>.Zero
+            Vector.Widen(v, &lo, &hi)
+            let mutable a = Vector<uint32>.Zero
+            let mutable b = Vector<uint32>.Zero
+            Vector.Widen(lo, &a, &b)
+            out.[0] <- Vector.AsVectorInt32 a
+            out.[1] <- Vector.AsVectorInt32 b
+            Vector.Widen(hi, &a, &b)
+            out.[2] <- Vector.AsVectorInt32 a
+            out.[3] <- Vector.AsVectorInt32 b
+        let mutable x = 0
+        if Vector.IsHardwareAccelerated then
+            while x + step <= n && yo + x + step <= y.Length && cbo + x + step <= cb.Length && cro + x + step <= cr.Length do
+                widen (Vector<byte>(y, yo + x)) wy
+                widen (Vector<byte>(cb, cbo + x)) wb
+                widen (Vector<byte>(cr, cro + x)) wr
+                for j in 0 .. 3 do
+                    let yv = wy.[j]
+                    let cbm = wb.[j] - c128
+                    let crm = wr.[j] - c128
+                    let r = Vector.Min(Vector.Max(yv + Vector.ShiftRightArithmetic(crm * kr + half, 16), zero), c255)
+                    let g = Vector.Min(Vector.Max(yv + Vector.ShiftRightArithmetic(cbm * kgb + crm * kgr + half, 16), zero), c255)
+                    let b = Vector.Min(Vector.Max(yv + Vector.ShiftRightArithmetic(cbm * kb + half, 16), zero), c255)
+                    let p = alpha ||| Vector.ShiftLeft(r, 16) ||| Vector.ShiftLeft(g, 8) ||| b
+                    (Vector.AsVectorUInt32 p).CopyTo(dst, o + x + j * lanes)
+                x <- x + step
+        x
+#endif
+
 // ---- Public API ----------------------------------------------------------------------------
 
 /// Header information: display size (axes swapped for EXIF orientations 5..8), orientation.
@@ -1241,7 +1296,12 @@ let decode (data: byte[]) (ctx: DecodeContext) : RawImage =
         | YCbCr ->
             let r1, o1 = rows.[1], offs.[1]
             let r2, o2 = rows.[2], offs.[2]
-            for x in 0 .. w - 1 do
+            let start =
+#if !FABLE_COMPILER
+                if Simd.enabled () then Fast.ycbcrRow r0 o0 r1 o1 r2 o2 px o w else
+#endif
+                    0
+            for x in start .. w - 1 do
                 px.[o + x] <- Color.ycbcr (int r0.[o0 + x]) (int r1.[o1 + x]) (int r2.[o2 + x])
         | Rgb ->
             let r1, o1 = rows.[1], offs.[1]
