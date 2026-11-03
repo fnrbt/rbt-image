@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Conformance gate.
 #   1. Build the C reference decoder (tools/ref) if needed.
-#   2. Decode every corpus image with it into tests/.cache/refout (<rel>.rimg, or <rel>.err).
+#   2. Decode every corpus image with it into tests/.cache/refout (<rel>.rimg, or <rel>.err),
+#      and every JPEG with libjpeg-turbo (Pillow venv, tools/ref/ljt-ref.py) into refout-ljt.
 #   3. Build the tests and run the comparison twice: SIMD paths, then scalar (--scalar).
 # Exit 0 only when both runs report no FAIL. Usage: tools/conformance.sh [--refs-only | --filter s] [-v]
 # Set HEAVY to a wrapper (e.g. ~/Dev/browser/tools/heavy.sh -m 4) to run dotnet under limits.
@@ -24,6 +25,12 @@ find "$corpus" -type f \( -iname '*.png' -o -iname '*.jpg' -o -iname '*.jpeg' -o
         fi
     fi
 done
+# libjpeg-turbo references for JPEG (the gate's primary JPEG reference; see Conformance.fs).
+if "$repo/tools/ref/build-pillow.sh" > "$repo/tests/.cache/ref/pillow.log" 2>&1; then
+    "$repo/tests/.cache/ref/pillow-venv/bin/python" -I "$repo/tools/ref/ljt-ref.py" "$corpus" "$repo/tests/.cache/refout-ljt" > /dev/null
+else
+    echo "libjpeg-turbo reference unavailable (tools/ref/build-pillow.sh failed, see tests/.cache/ref/pillow.log): JPEG files are compared with stb_image only"
+fi
 [ "${1:-}" = "--refs-only" ] && exit 0
 cd "$repo"
 ${HEAVY:-} dotnet build tests/Rbt.Image.Tests/Rbt.Image.Tests.fsproj -c Release -v q -nologo > tests/.cache/build.log 2>&1 \
