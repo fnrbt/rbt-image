@@ -5,11 +5,25 @@ namespace Rbt.Image.Codecs
 module Predictors =
 
     let inline private paeth (a: int) (b: int) (c: int) =
-        let p = a + b - c
-        let pa = abs (p - a)
-        let pb = abs (p - b)
-        let pc = abs (p - c)
+        let pa = abs (b - c)
+        let pb = abs (a - c)
+        let pc = abs (a + b - c - c)
         if pa <= pb && pa <= pc then a elif pb <= pc then b else c
+
+#if !FABLE_COMPILER
+    /// row[i] += prev[i] for i < length, with System.Numerics.Vector (same result as scalar).
+    let private upSimd (row: byte[]) (rowOffset: int) (prev: byte[]) (prevOffset: int) (length: int) =
+        let w = System.Numerics.Vector<byte>.Count
+        let mutable i = 0
+        while i + w <= length do
+            let a = System.Numerics.Vector<byte>(row, rowOffset + i)
+            let b = System.Numerics.Vector<byte>(prev, prevOffset + i)
+            (a + b).CopyTo(row, rowOffset + i)
+            i <- i + w
+        while i < length do
+            row.[rowOffset + i] <- row.[rowOffset + i] + prev.[prevOffset + i]
+            i <- i + 1
+#endif
 
     /// Undo PNG filter `filter` (0 None, 1 Sub, 2 Up, 3 Average, 4 Paeth) in place on
     /// row[rowOffset .. rowOffset + length). `prev` holds the previous unfiltered row at
@@ -17,26 +31,47 @@ module Predictors =
     /// number of bytes per complete pixel, at least 1. Raises InvalidData for another filter.
     let unfilterRow (filter: int) (row: byte[]) (rowOffset: int) (prev: byte[]) (prevOffset: int) (length: int) (bpp: int) =
         let hasPrev = prevOffset >= 0
+        let lead = min bpp length
         match filter with
         | 0 -> ()
         | 1 ->
-            for i in bpp .. length - 1 do
-                row.[rowOffset + i] <- row.[rowOffset + i] + row.[rowOffset + i - bpp]
+            for i in rowOffset + bpp .. rowOffset + length - 1 do
+                row.[i] <- row.[i] + row.[i - bpp]
         | 2 ->
             if hasPrev then
-                for i in 0 .. length - 1 do
-                    row.[rowOffset + i] <- row.[rowOffset + i] + prev.[prevOffset + i]
+#if !FABLE_COMPILER
+                if Simd.enabled () && length >= 2 * System.Numerics.Vector<byte>.Count then
+                    upSimd row rowOffset prev prevOffset length
+                else
+#endif
+                    let d = prevOffset - rowOffset
+                    for i in rowOffset .. rowOffset + length - 1 do
+                        row.[i] <- row.[i] + prev.[i + d]
         | 3 ->
-            for i in 0 .. length - 1 do
-                let left = if i >= bpp then int row.[rowOffset + i - bpp] else 0
-                let up = if hasPrev then int prev.[prevOffset + i] else 0
-                row.[rowOffset + i] <- row.[rowOffset + i] + byte ((left + up) >>> 1)
+            if hasPrev then
+                let d = prevOffset - rowOffset
+                for i in rowOffset .. rowOffset + lead - 1 do
+                    row.[i] <- row.[i] + (prev.[i + d] >>> 1)
+                for i in rowOffset + bpp .. rowOffset + length - 1 do
+                    row.[i] <- row.[i] + byte ((int row.[i - bpp] + int prev.[i + d]) >>> 1)
+            else
+                for i in rowOffset + bpp .. rowOffset + length - 1 do
+                    row.[i] <- row.[i] + (row.[i - bpp] >>> 1)
         | 4 ->
-            for i in 0 .. length - 1 do
-                let a = if i >= bpp then int row.[rowOffset + i - bpp] else 0
-                let b = if hasPrev then int prev.[prevOffset + i] else 0
-                let c = if hasPrev && i >= bpp then int prev.[prevOffset + i - bpp] else 0
-                row.[rowOffset + i] <- row.[rowOffset + i] + byte (paeth a b c)
+            if hasPrev then
+                let d = prevOffset - rowOffset
+                // paeth(0, b, 0) = b
+                for i in rowOffset .. rowOffset + lead - 1 do
+                    row.[i] <- row.[i] + prev.[i + d]
+                for i in rowOffset + bpp .. rowOffset + length - 1 do
+                    let a = int row.[i - bpp]
+                    let b = int prev.[i + d]
+                    let c = int prev.[i + d - bpp]
+                    row.[i] <- row.[i] + byte (paeth a b c)
+            else
+                // paeth(a, 0, 0) = a: the Sub filter.
+                for i in rowOffset + bpp .. rowOffset + length - 1 do
+                    row.[i] <- row.[i] + row.[i - bpp]
         | f -> invalid (sprintf "unknown PNG filter type %d" f)
 
     /// PNG-style prediction over a buffer of `rows` rows, each a filter-type byte followed

@@ -31,3 +31,40 @@ webp/edge/trunc-lossy-60.webp	nocrash	truncated copy (tools/corpus/gen-webp.sh):
 webp/edge/trunc-lossy-alpha-30.webp	nocrash	truncated copy (tools/corpus/gen-webp.sh): WebPDecodeRGBA / WebPAnimDecoder fail on it; we return the decoded part (partial), like an incremental decoder
 webp/edge/trunc-lossy-alpha-80.webp	nocrash	truncated copy (tools/corpus/gen-webp.sh): WebPDecodeRGBA / WebPAnimDecoder fail on it; we return the decoded part (partial), like an incremental decoder
 webp/edge/trunc-lossy-header.webp	nocrash	truncated copy (tools/corpus/gen-webp.sh): WebPDecodeRGBA / WebPAnimDecoder fail on it; we return the decoded part (partial), like an incremental decoder
+bmp/bmpsuite/g/rgb24pal.bmp	ref:bmp/bmpsuite/ref/rgb24.png	stb_image 2.30 skips the gap between header and pixels twice for a 16/24/32-bit BMP with a palette and reads past the pixels; bmpsuite's reference instead
+bmp/bmpsuite/g/rgb16-565pal.bmp	ref:bmp/bmpsuite/g/rgb16-565.bmp	stb_image 2.30 skips the gap between header and pixels twice when a 16/24/32-bit BMP has a palette; compared with stb_image on g/rgb16-565.bmp, the same pixels without the palette
+bmp/bmpsuite/g/pal4rle.bmp	ref:bmp/bmpsuite/ref/pal4.png	stb_image has no RLE; bmpsuite's reference
+bmp/bmpsuite/g/pal8rle.bmp	ref:bmp/bmpsuite/ref/pal8.png	stb_image has no RLE; bmpsuite's reference
+bmp/bmpsuite/q/pal1p1.bmp	ref:bmp/bmpsuite/ref/pal1p1.png	check against bmpsuite's reference (stb: palette size)
+bmp/bmpsuite/q/pal2.bmp	ref:bmp/bmpsuite/ref/pal2.png	stb_image has no 2-bit BMP; bmpsuite's reference
+bmp/bmpsuite/q/pal2color.bmp	ref:bmp/bmpsuite/ref/pal2color.png	stb_image has no 2-bit BMP; bmpsuite's reference
+bmp/bmpsuite/q/pal4rletrns.bmp	ref:bmp/bmpsuite/ref/pal4rletrns.png	RLE delta skips: undefined pixels transparent, as browsers; bmpsuite's reference
+bmp/bmpsuite/q/pal8rletrns.bmp	ref:bmp/bmpsuite/ref/pal8rletrns.png	RLE delta skips: undefined pixels transparent, as browsers; bmpsuite's reference
+bmp/bmpsuite/q/pal4rlecut.bmp	ref:bmp/bmpsuite/ref/pal4rlecut.png	RLE early EOL / EOB: undefined pixels transparent, as browsers; bmpsuite's reference
+bmp/bmpsuite/q/pal8rlecut.bmp	ref:bmp/bmpsuite/ref/pal8rlecut.png	RLE early EOL / EOB: undefined pixels transparent, as browsers; bmpsuite's reference
+bmp/bmpsuite/q/rgb16-231.bmp	ref:bmp/bmpsuite/ref/rgb16-231.png	check against bmpsuite's reference
+bmp/bmpsuite/q/rgb16-3103.bmp	reftol:1:bmp/bmpsuite/ref/rgb16-3103.png	stb_image rejects a 10-bit mask; bmpsuite's reference rounds v*255/max where we replicate bits as stb_image (and keep the top 8 bits of wider masks): within 1
+bmp/bmpsuite/q/rgb16faketrns.bmp	ref:bmp/bmpsuite/g/rgb16.bmp	the unused top bit of 5-5-5 pixels is not alpha (as stb_image and browsers); bmpsuite's reference makes those pixels transparent. Compared with stb_image on g/rgb16.bmp, the same pixels
+bmp/bmpsuite/q/rgb32-7187.bmp	ref:bmp/bmpsuite/ref/rgb32-7187.png	stb_image rejects masks over 8 bits; bmpsuite's reference
+bmp/bmpsuite/q/rgba16-1924.bmp	ref:bmp/bmpsuite/ref/rgba16-1924.png	stb_image rejects masks over 8 bits; bmpsuite's reference
+bmp/bmpsuite/q/rgba16-4444.bmp	ref:bmp/bmpsuite/ref/rgba16-4444.png	check against bmpsuite's reference
+bmp/bmpsuite/q/rgba16-5551.bmp	reftol:1:bmp/bmpsuite/ref/rgba16-5551.png	bmpsuite's reference rounds v*255/max where stb_image replicates bits: within 1
+bmp/bmpsuite/q/rgba32-1010102.bmp	reftol:1:bmp/bmpsuite/ref/rgba32-1010102.png	stb_image rejects masks over 8 bits; we keep the top 8 bits, bmpsuite's reference rounds: within 1
+bmp/bmpsuite/q/rgba32-61754.bmp	ref:bmp/bmpsuite/ref/rgba32-61754.png	stb_image rejects masks over 8 bits; bmpsuite's reference
+bmp/bmpsuite/q/rgba32-81284.bmp	ref:bmp/bmpsuite/ref/rgba32-81284.png	stb_image rejects masks over 8 bits; bmpsuite's reference
+bmp/bmpsuite/q/rgba32-1.bmp	ref:bmp/bmpsuite/ref/rgba32.png	check against bmpsuite's reference
+bmp/bmpsuite/q/rgba32-2.bmp	ref:bmp/bmpsuite/ref/rgba32.png	check against bmpsuite's reference
+bmp/bmpsuite/q/rgba32abf.bmp	ref:bmp/bmpsuite/ref/rgba32.png	stb_image has no BI_ALPHABITFIELDS; bmpsuite's reference
+bmp/bmpsuite/q/rgba32h56.bmp	ref:bmp/bmpsuite/ref/rgba32.png	stb_image misreads the 56-byte header; bmpsuite's reference
+bmp/bmpsuite/q/rgb32h52.bmp	ref:bmp/bmpsuite/ref/rgb24.png	stb_image has no 52-byte header; bmpsuite's reference
+bmp/bmpsuite/q/rgb32-xbgr.bmp	ref:bmp/bmpsuite/ref/rgb24.png	check against bmpsuite's reference
+bmp/bmpsuite/q/pal8os2v2.bmp	ref:bmp/bmpsuite/ref/pal8.png	stb_image has no OS/2 2.x header; bmpsuite's reference
+bmp/bmpsuite/q/pal8os2v2-16.bmp	ref:bmp/bmpsuite/ref/pal8.png	stb_image has no OS/2 2.x header; bmpsuite's reference
+bmp/bmpsuite/q/pal8offs.bmp	ref:bmp/bmpsuite/ref/pal8.png	stb_image rejects the gap after the palette; bmpsuite's reference
+bmp/bmpsuite/q/pal8oversizepal.bmp	ref:bmp/bmpsuite/ref/pal8.png	stb_image rejects 300 palette entries; bmpsuite's reference
+bmp/bmpsuite/q/rgb24largepal.bmp	ref:bmp/bmpsuite/ref/rgb24.png	stb_image rejects the large gap; bmpsuite's reference
+png/edge/idat-crc-error.png	fail	CRC error in IDAT: libpng (browsers) reject the file; stb_image does not check CRCs
+gif/suite/gif87a-animation.gif	nocrash	the file is GIF89a (despite its name) and has the structure of images-overlap.gif (full-canvas images, no extensions), for which the suite expects one combined frame; it marks this one force-animation (4 frames). One rule cannot give both; we follow images-overlap and decode one frame
+gif/edge/truncated-second-frame.gif	nocrash	cut inside the second frame's LZW data: we keep the decoded part of the frame (browsers); stb_image reads zero bytes past the end and keeps decoding garbage codes
+bmp/edge/truncated-rows.bmp	nocrash	rows missing at the end: we leave them transparent with Partial = true (browsers); stb_image reads zeros past the end (opaque black)
+bmp/edge/header-only.bmp	nocrash	no pixel data: transparent with Partial = true (browsers); stb_image reads zeros (opaque black)
