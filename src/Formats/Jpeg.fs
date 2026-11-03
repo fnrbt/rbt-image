@@ -792,7 +792,9 @@ let private runScan (st: State) (s: Scratch) (scan: Scan) (pos: int) : int =
                             consumeMarker e
                             mk <- nextMarker e
                         else
-                            insufficient <- true
+                            // Leave the marker: the interval reads as empty (libjpeg keeps its
+                            // out-of-data flag as it was, so the first MCU decodes from the
+                            // zero bits fed at the marker).
                             decided <- true
                 expected <- (expected + 1) &&& 7
                 for c in comps do
