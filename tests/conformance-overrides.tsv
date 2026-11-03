@@ -1,0 +1,2 @@
+# Per-file exceptions to the default rules in tests/Rbt.Image.Tests/Conformance.fs.
+# path (relative to tests/corpus)<TAB>rule (exact | tol:N | fail | nocrash | skip | gifsuite | ref:<path>)<TAB>why

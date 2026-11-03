@@ -24,6 +24,18 @@ module Fail =
     let inline truncated () : 'a = raise (DecodeFailure Truncated)
     let inline unsupported (msg: string) : 'a = raise (DecodeFailure(UnsupportedFeature msg))
 
+/// Switch for the System.Numerics.Vector code paths (.NET only). The scalar paths are the
+/// reference; the conformance gate runs both. Under Fable this is always false.
+module Simd =
+#if FABLE_COMPILER
+    let enabled () = false
+    let setEnabled (_: bool) = ()
+#else
+    let mutable private on = System.Numerics.Vector.IsHardwareAccelerated
+    let enabled () = on
+    let setEnabled (value: bool) = on <- value && System.Numerics.Vector.IsHardwareAccelerated
+#endif
+
 module Codec =
     /// Run a codec function, turning DecodeFailure and unexpected exceptions into Error.
     let run (f: unit -> 'T) : Result<'T, DecodeError> =

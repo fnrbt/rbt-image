@@ -82,10 +82,14 @@ type ImageDecoder =
                     let px = f.Pixels
                     if px.Length <> raw.Width * raw.Height then
                         fail (InternalError "frame size does not match the canvas")
-                    if raw.HasAlpha then PixelBuffer.premultiply px
+                    // Resampling needs premultiplied colour; straight output without
+                    // resampling never goes through premultiplication (it is lossy).
+                    let resize = scaledW <> raw.Width || scaledH <> raw.Height
+                    let premul = raw.HasAlpha && (options.Premultiply || resize)
+                    if premul then PixelBuffer.premultiply px
                     let scaled = Resample.downscale ctx px raw.Width raw.Height scaledW scaledH
                     let oriented, w, h = PixelBuffer.orient ctx orientation scaled scaledW scaledH
-                    if raw.HasAlpha && not options.Premultiply then PixelBuffer.unpremultiply oriented
+                    if premul && not options.Premultiply then PixelBuffer.unpremultiply oriented
                     { Bitmap = { Width = w; Height = h; Pixels = oriented }; DelayMs = f.DelayMs })
                 |> List.toArray
             { Info = info

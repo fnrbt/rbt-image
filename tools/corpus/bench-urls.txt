@@ -1,0 +1,5 @@
+# Large real-world files for the benchmark only (not in git): fetch-real.sh bench-urls.txt tests/.cache/bench
+fronalpstock-big.jpg	https://upload.wikimedia.org/wikipedia/commons/3/3f/Fronalpstock_big.jpg
+earth-blue-marble.jpg	https://upload.wikimedia.org/wikipedia/commons/9/97/The_Earth_seen_from_Apollo_17.jpg
+mobile-phone-4000x3000.png	https://upload.wikimedia.org/wikipedia/commons/b/b6/Image_created_with_a_mobile_phone.png
+png-test-3120x3920.png	https://upload.wikimedia.org/wikipedia/commons/6/6a/PNG_Test.png
