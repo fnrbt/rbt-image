@@ -1,0 +1,39 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <PackageId>Rbt.Image</PackageId>
+    <RootNamespace>Rbt.Image</RootNamespace>
+    <Description>Memory-safe image decoding in F# (.NET and Fable): PNG/APNG, JPEG, GIF, BMP, ICO/CUR and WebP to BGRA pixels, with the codec building blocks (inflate, LZW, predictors, Huffman, colour conversion, resampling) as public modules.</Description>
+    <Authors>Rbt</Authors>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);FS3370;FS1182</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Types.fs" />
+    <Compile Include="Codecs/Core.fs" />
+    <Compile Include="Codecs/PixelBuffer.fs" />
+    <Compile Include="Codecs/Color.fs" />
+    <Compile Include="Codecs/Resample.fs" />
+    <Compile Include="Codecs/BitReader.fs" />
+    <Compile Include="Codecs/Huffman.fs" />
+    <Compile Include="Codecs/Inflate.fs" />
+    <Compile Include="Codecs/Lzw.fs" />
+    <Compile Include="Codecs/Predictors.fs" />
+    <Compile Include="Formats/Png.fs" />
+    <Compile Include="Formats/Gif.fs" />
+    <Compile Include="Formats/Bmp.fs" />
+    <Compile Include="Formats/Jpeg.fs" />
+    <Compile Include="Formats/Vp8l.fs" />
+    <Compile Include="Formats/Vp8.fs" />
+    <Compile Include="Formats/WebP.fs" />
+    <Compile Include="Formats/Ico.fs" />
+    <Compile Include="ImageDecoder.fs" />
+  </ItemGroup>
+  <!-- Fable compiles its dependencies from F# source: ship the sources under fable/
+       (the Fable library convention) so a consumer that only has the package can
+       compile this library to JavaScript. -->
+  <ItemGroup>
+    <Content Include="$(MSBuildProjectFullPath)" PackagePath="fable/" Pack="true" Visible="false" />
+    <Content Include="@(Compile)" PackagePath="fable/%(RelativeDir)" Pack="true" Visible="false" />
+  </ItemGroup>
+</Project>

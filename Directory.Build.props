@@ -1,0 +1,9 @@
+<Project>
+  <PropertyGroup>
+    <!-- Published packages declare the FSharp.Core they compiled against as a minimum;
+         pin it like the other Rbt packages instead of inheriting the SDK's. -->
+    <FSharpCoreImplicitPackageVersion>10.1.402</FSharpCoreImplicitPackageVersion>
+    <LangVersion>latest</LangVersion>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+  </PropertyGroup>
+</Project>

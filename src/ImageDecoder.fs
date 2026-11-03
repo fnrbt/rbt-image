@@ -1,0 +1,97 @@
+namespace Rbt.Image
+
+open System
+open Rbt.Image.Codecs
+open Rbt.Image.Formats
+
+/// Entry points: format detection, header probe and decode.
+/// None of these throw; failures come back as DecodeError.
+[<AbstractClass; Sealed>]
+type ImageDecoder =
+
+    /// Detect the format from the first bytes of data[offset .. offset + length).
+    static member DetectFormat(data: byte[], offset: int, length: int) : ImageFormat =
+        let n = max 0 (min length (data.Length - offset))
+        let byteAt i = data.[offset + i]
+        let at i (s: string) =
+            n >= i + s.Length
+            && (let mutable ok = true
+                for k in 0 .. s.Length - 1 do
+                    if byteAt (i + k) <> byte s.[k] then ok <- false
+                ok)
+        if n >= 8 && byteAt 0 = 0x89uy && at 1 "PNG\r\n\026\n" then ImageFormat.Png
+        elif n >= 3 && byteAt 0 = 0xFFuy && byteAt 1 = 0xD8uy && byteAt 2 = 0xFFuy then ImageFormat.Jpeg
+        elif at 0 "GIF87a" || at 0 "GIF89a" then ImageFormat.Gif
+        elif at 0 "RIFF" && at 8 "WEBP" then ImageFormat.WebP
+        elif at 0 "BM" && n >= 14 then ImageFormat.Bmp
+        elif n >= 6 && byteAt 0 = 0uy && byteAt 1 = 0uy && byteAt 3 = 0uy && (byteAt 2 = 1uy || byteAt 2 = 2uy)
+             && (byteAt 4 <> 0uy || byteAt 5 <> 0uy) then
+            if byteAt 2 = 1uy then ImageFormat.Ico else ImageFormat.Cur
+        elif at 4 "ftyp" then
+            // ISOBMFF: AVIF when the major or a compatible brand is avif/avis.
+            let boxSize = (int (byteAt 0) <<< 24) ||| (int (byteAt 1) <<< 16) ||| (int (byteAt 2) <<< 8) ||| int (byteAt 3)
+            let fin = min n (if boxSize >= 16 then boxSize else n)
+            let mutable found = false
+            let mutable off = 8
+            while not found && off + 4 <= fin && off <= 128 do
+                if off <> 12 && (at off "avif" || at off "avis") then found <- true
+                off <- off + 4
+            if found then ImageFormat.Avif else ImageFormat.Unknown
+        else ImageFormat.Unknown
+
+    static member DetectFormat(data: byte[]) : ImageFormat =
+        ImageDecoder.DetectFormat(data, 0, data.Length)
+
+    /// Read the header only: format, display size, frame count, alpha.
+    static member Probe(data: byte[]) : Result<ImageInfo, DecodeError> =
+        let run () =
+            match ImageDecoder.DetectFormat data with
+            | ImageFormat.Png -> Png.probe data
+            | ImageFormat.Jpeg -> Jpeg.probe data
+            | ImageFormat.Gif -> Gif.probe data
+            | ImageFormat.Bmp -> Bmp.probe data
+            | ImageFormat.Ico | ImageFormat.Cur -> Ico.probe data
+            | ImageFormat.WebP -> WebP.probe data
+            | f -> fail (UnsupportedFormat f)
+        Codec.run run
+
+    /// Decode to pixels (see Bitmap for the layout).
+    static member Decode(data: byte[], options: DecodeOptions) : Result<DecodedImage, DecodeError> =
+        let ctx = DecodeContext(options)
+        let run () =
+            let format = ImageDecoder.DetectFormat data
+            let info, raw =
+                match format with
+                | ImageFormat.Png -> Png.probe data, Png.decode data ctx
+                | ImageFormat.Jpeg -> Jpeg.probe data, Jpeg.decode data ctx
+                | ImageFormat.Gif -> Gif.probe data, Gif.decode data ctx
+                | ImageFormat.Bmp -> Bmp.probe data, Bmp.decode data ctx
+                | ImageFormat.Ico | ImageFormat.Cur -> Ico.probe data, Ico.decode data ctx
+                | ImageFormat.WebP -> WebP.probe data, WebP.decode data ctx
+                | f -> fail (UnsupportedFormat f)
+            if List.isEmpty raw.Frames then fail Truncated
+            let orientation = if options.ApplyOrientation then raw.Orientation else 1
+            let swap = orientation >= 5
+            // The bound applies to the displayed image.
+            let dispW, dispH = if swap then raw.Height, raw.Width else raw.Width, raw.Height
+            let outW, outH = Resample.fitSize dispW dispH options.MaxWidth options.MaxHeight
+            let scaledW, scaledH = if swap then outH, outW else outW, outH
+            let frames =
+                raw.Frames
+                |> List.map (fun f ->
+                    let px = f.Pixels
+                    if px.Length <> raw.Width * raw.Height then
+                        fail (InternalError "frame size does not match the canvas")
+                    if raw.HasAlpha then PixelBuffer.premultiply px
+                    let scaled = Resample.downscale ctx px raw.Width raw.Height scaledW scaledH
+                    let oriented, w, h = PixelBuffer.orient ctx orientation scaled scaledW scaledH
+                    if raw.HasAlpha && not options.Premultiply then PixelBuffer.unpremultiply oriented
+                    { Bitmap = { Width = w; Height = h; Pixels = oriented }; DelayMs = f.DelayMs })
+                |> List.toArray
+            { Info = info
+              Frames = frames
+              LoopCount = raw.LoopCount
+              IsPartial = raw.Partial }
+        Codec.run run
+
+    static member Decode(data: byte[]) = ImageDecoder.Decode(data, DecodeOptions.Default)
