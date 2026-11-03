@@ -1,2 +1,9 @@
 # Per-file exceptions to the default rules in tests/Rbt.Image.Tests/Conformance.fs.
 # path (relative to tests/corpus)<TAB>rule (exact | tol:N | fail | nocrash | skip | gifsuite | ref:<path>)<TAB>why
+webp/edge/trunc-anim-70.webp	nocrash	truncated copy (tools/corpus/gen-webp.sh): WebPDecodeRGBA / WebPAnimDecoder fail on it; we return the decoded part (partial), like an incremental decoder
+webp/edge/trunc-lossless-5.webp	nocrash	truncated copy (tools/corpus/gen-webp.sh): WebPDecodeRGBA / WebPAnimDecoder fail on it; we return the decoded part (partial), like an incremental decoder
+webp/edge/trunc-lossless-50.webp	nocrash	truncated copy (tools/corpus/gen-webp.sh): WebPDecodeRGBA / WebPAnimDecoder fail on it; we return the decoded part (partial), like an incremental decoder
+webp/edge/trunc-lossy-60.webp	nocrash	truncated copy (tools/corpus/gen-webp.sh): WebPDecodeRGBA / WebPAnimDecoder fail on it; we return the decoded part (partial), like an incremental decoder
+webp/edge/trunc-lossy-alpha-30.webp	nocrash	truncated copy (tools/corpus/gen-webp.sh): WebPDecodeRGBA / WebPAnimDecoder fail on it; we return the decoded part (partial), like an incremental decoder
+webp/edge/trunc-lossy-alpha-80.webp	nocrash	truncated copy (tools/corpus/gen-webp.sh): WebPDecodeRGBA / WebPAnimDecoder fail on it; we return the decoded part (partial), like an incremental decoder
+webp/edge/trunc-lossy-header.webp	nocrash	truncated copy (tools/corpus/gen-webp.sh): WebPDecodeRGBA / WebPAnimDecoder fail on it; we return the decoded part (partial), like an incremental decoder
