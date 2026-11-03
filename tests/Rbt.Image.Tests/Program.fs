@@ -15,6 +15,9 @@ let private usage () =
     eprintfn "usage: Rbt.Image.Tests <command> [options]"
     eprintfn "  conformance [--filter s] [--scalar] [-v]   compare tests/corpus with the reference output"
     eprintfn "  decode <file> [--scalar]                    decode one file and print a summary"
+    eprintfn "  fuzz <format> --seed n --from i --to j [--timeout-ms t] [--out dir]"
+    eprintfn "  regress [--timeout-ms t]                    decode tests/regressions/**/*.bin"
+    eprintfn "  bench [--scalar-too] <dir>...               decode time per MP vs the native reference"
     2
 
 [<EntryPoint>]
@@ -25,6 +28,15 @@ let main argv =
     if flag "--scalar" then Simd.setEnabled false
     match args with
     | "conformance" :: _ -> Conformance.run (repoRoot ()) (value "--filter") (flag "-v")
+    | "fuzz" :: format :: _ ->
+        let repo = repoRoot ()
+        let out = value "--out" |> Option.defaultValue (Path.Combine(repo, "tests", ".cache", "fuzz"))
+        Fuzz.run repo format (int (defaultArg (value "--seed") "1")) (int (defaultArg (value "--from") "0"))
+            (int (defaultArg (value "--to") "1000")) (int (defaultArg (value "--timeout-ms") "5000")) out
+    | "regress" :: _ -> Fuzz.regress (repoRoot ()) (int (defaultArg (value "--timeout-ms") "10000"))
+    | "bench" :: rest ->
+        let dirs = rest |> List.filter (fun a -> not (a.StartsWith "--"))
+        Bench.run (repoRoot ()) dirs (flag "--scalar-too")
     | "decode" :: file :: _ ->
         let data = File.ReadAllBytes file
         printfn "probe: %A" (ImageDecoder.Probe data)
