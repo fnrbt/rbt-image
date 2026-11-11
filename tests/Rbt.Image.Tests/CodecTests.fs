@@ -285,6 +285,114 @@ let private xyzLutTests () =
             let struct(r,_,_) = Icc.toRgbComponents profile 1.0 0.0 0.0 1.0
             check (label + " display clips") (abs (r-1.0) < 1e-12)
 
+// The inverse fixture is an identity CLUT and output table; the first input
+// table can be nonlinear. Its expected values are calculated from ICC.1
+// encodings and the table entries, independently of the forward transform.
+let private withInverse bits pcs nonlinear =
+    let forward = xyzLut bits 3
+    let width = bits/8
+    let entries = if bits = 8 then 256 else 3
+    let header = if bits = 8 then 48 else 52
+    let invSize = header + width * (3*entries + 8*3 + 3*entries)
+    let invOffset = forward.Length + 12
+    let bytes = Array.zeroCreate<byte> (invOffset + invSize)
+    Array.blit forward 0 bytes 0 144
+    Array.blit forward 144 bytes 156 (forward.Length-144)
+    let u16 p n = bytes.[p] <- byte (n >>> 8); bytes.[p+1] <- byte n
+    let u32 p n =
+        bytes.[p] <- byte (n >>> 24); bytes.[p+1] <- byte (n >>> 16)
+        bytes.[p+2] <- byte (n >>> 8); bytes.[p+3] <- byte n
+    let sigAt p (s: string) = for i in 0..3 do bytes.[p+i] <- byte s.[i]
+    u32 0 bytes.Length; sigAt 20 pcs; u32 128 2; u32 136 156
+    sigAt 144 "B2A0"; u32 148 invOffset; u32 152 invSize
+    sigAt invOffset (if bits = 8 then "mft1" else "mft2")
+    bytes.[invOffset+8] <- 3uy; bytes.[invOffset+9] <- 3uy; bytes.[invOffset+10] <- 2uy
+    for i in 0..2 do u32 (invOffset+12+16*i) (if nonlinear && i = 0 then 32768 else 65536)
+    if bits = 16 then
+        u16 (invOffset+48) entries
+        u16 (invOffset+50) entries
+    let maximum = if bits = 8 then 255 else 65535
+    let mutable p = invOffset+header
+    let sample n =
+        if bits = 8 then bytes.[p] <- byte n else u16 p n
+        p <- p+width
+    for channel in 0..2 do
+        for i in 0..entries-1 do
+            let value =
+                if nonlinear && channel = 0 then
+                    if bits = 8 then (i*i+127)/255
+                    else if i = 1 then 16384 else i*maximum/2
+                else (i*maximum + (entries-1)/2)/(entries-1)
+            sample value
+    for corner in 0..7 do
+        for bit in [4;2;1] do sample (if corner &&& bit <> 0 then maximum else 0)
+    for _ in 0..2 do
+        for i in 0..entries-1 do sample ((i*maximum + (entries-1)/2)/(entries-1))
+    bytes, invOffset
+
+let private inverseLutTests () =
+    for bits in [8;16] do
+        let maximum = if bits = 8 then 255.0 else 65535.0
+        let unit = if bits = 8 then 128.0 else 32768.0
+        let bytes, offset = withInverse bits "XYZ " false
+        let profile = Icc.tryParse bytes |> Option.get
+        let inverse = Icc.tryFromPcs profile |> Option.get
+        let struct(r,g,b) = inverse 1.0 0.5 1.5
+        let tolerance = if bits = 8 then 1e-10 else 0.00002
+        check (sprintf "mft%d XYZ inverse fixed-point" bits)
+            (abs (r-unit/maximum) < tolerance && abs (g-unit/(2.0*maximum)) < tolerance &&
+             abs (b-1.5*unit/maximum) < tolerance)
+        let struct(lo,hi,_) = inverse -1.0 3.0 0.0
+        check (sprintf "mft%d XYZ inverse clips boundaries" bits) (lo = 0.0 && hi = 1.0)
+        let ordered, _ = withInverse bits "XYZ " true
+        let orderedInverse = Icc.tryParse ordered |> Option.get |> Icc.tryFromPcs |> Option.get
+        // X encodes as 0.5; matrix halves it before the nonlinear input table.
+        let struct(actual,_,_) = orderedInverse (0.5*maximum/unit) 0.0 0.0
+        let expected =
+            if bits = 8 then (16.0*0.25 + 16.0*0.75)/255.0
+            else 0.5*16384.0/65535.0
+        check (sprintf "mft%d matrix before input table" bits) (abs (actual-expected) < 0.00002)
+        let lab, _ = withInverse bits "Lab " false
+        let labInverse = Icc.tryParse lab |> Option.get |> Icc.tryFromPcs |> Option.get
+        let struct(l,a,b) = labInverse 0.9642 1.0 0.8249
+        let labMax = if bits = 8 then 1.0 else 65280.0/65535.0
+        let neutral = if bits = 8 then 128.0/255.0 else 32768.0/65535.0
+        check (sprintf "mft%d Lab white encoding" bits)
+            (abs (l-labMax) < tolerance && abs (a-neutral) < tolerance && abs (b-neutral) < tolerance)
+        // L*=100, a*=127, b*=-128, evaluated directly from the CIE
+        // inverse formula; this exercises both extrema and the Lab offset.
+        let xx = 0.9642 * pown (1.0+127.0/500.0) 3
+        let zz = 0.8249 * pown (1.0+128.0/200.0) 3
+        let struct(ll,aa,bb) = labInverse xx 1.0 zz
+        let topA = if bits = 8 then 1.0 else 65280.0/65535.0
+        check (sprintf "mft%d Lab chroma extrema" bits)
+            (abs (ll-labMax) < tolerance && abs (aa-topA) < tolerance && abs bb < tolerance)
+        let struct(black,_,_) = labInverse 0.0 0.0 0.0
+        let invalidLab, labOffset = withInverse bits "Lab " false
+        invalidLab.[labOffset+12] <- 0uy; invalidLab.[labOffset+13] <- 0uy
+        let labProfile = Icc.tryParse invalidLab |> Option.get
+        check (sprintf "mft%d Lab rejects nonidentity matrix" bits)
+            (Option.isSome (Icc.tryToPcs labProfile) && Option.isNone (Icc.tryFromPcs labProfile))
+        check (sprintf "mft%d Lab black encoding" bits) (abs black < tolerance)
+        for kind in 0..3 do
+            let bad = Array.copy bytes
+            match kind with
+            | 0 -> bad.[offset] <- byte 'X' // unsupported tag type
+            | 1 -> bad.[offset+8] <- 4uy // incompatible input channels
+            | 2 -> bad.[offset+9] <- 4uy // incompatible output channels
+            | _ -> bad.[152] <- 0uy; bad.[153] <- 0uy; bad.[154] <- 0uy; bad.[155] <- 52uy
+            match Icc.tryParse bad with
+            | Some p ->
+                check (sprintf "mft%d bad inverse %d preserves forward" bits kind) (Icc.tryToPcs p |> Option.isSome)
+                check (sprintf "mft%d bad inverse %d unavailable" bits kind) (Icc.tryFromPcs p |> Option.isNone)
+            | None -> check (sprintf "mft%d bad inverse %d preserves profile" bits kind) false
+        let forwardMatrix = xyzLut bits 3
+        // Non-PCS input means this matrix is not applied.
+        forwardMatrix.[144+12] <- 0uy; forwardMatrix.[144+13] <- 0uy
+        let forward = Icc.tryParse forwardMatrix |> Option.get |> Icc.tryToPcs |> Option.get
+        let struct(x,_,_) = forward 1.0 0.0 0.0 0.0
+        check (sprintf "mft%d forward ignores non-PCS matrix" bits) (abs (x-1.5) < 1e-10)
+
 let private iccTests () =
     // Deterministic ICC profiles; expected sRGB bytes come from LittleCMS 2,
     // relative colorimetric without black-point compensation.
@@ -336,6 +444,7 @@ let private iccTests () =
         invalid.[36] <- byte '!'
         check (name + " invalid ICC signature rejected") (Icc.tryParse invalid |> Option.isNone)
     xyzLutTests ()
+    inverseLutTests ()
 
 let runIcc () : int =
     iccTests ()

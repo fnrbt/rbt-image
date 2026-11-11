@@ -3,7 +3,7 @@ namespace Rbt.Image.Codecs
 open System
 
 /// ICC input profiles converted to display sRGB. Matrix/TRC profiles and lut8/lut16
-/// A2B0 profiles are supported; unsupported or malformed profiles return None.
+/// A2B0 profiles are supported, with explicit RGB B2A0 LUT inverses when available.
 module Icc =
     type Transform3 = float -> float -> float -> struct(float * float * float)
     type ForwardTransform = float -> float -> float -> float -> struct(float * float * float)
@@ -15,7 +15,6 @@ module Icc =
               FromPcs: Transform3 option }
 
     /// Unclipped D50 XYZ PCS transforms, available only where explicitly supported.
-    /// LUT and gray profiles have no inverse.
     let tryToPcs profile = profile.ToPcs
     let tryFromPcs profile = profile.FromPcs
 
@@ -155,7 +154,9 @@ module Icc =
                     else clamp ((Math.Pow(max 0.0 (y-e),1.0/g)-c)/a))
         | _ -> None
 
-    let private lut (b: byte[]) offset size pcs channels =
+    // ICC.1 lut8Type/lut16Type: the matrix precedes the input tables and is
+    // used only when the LUT input is PCSXYZ (a B2A transform).
+    let private lut (b: byte[]) offset size channels inputXyz =
         if size < 52 || not (safe b offset size) then None else
         let sigType = signature b offset
         if sigType <> "mft1" && sigType <> "mft2" then None else
@@ -169,7 +170,8 @@ module Icc =
         let required = 48L + (if sigType = "mft2" then 4L else 0L) +
                        int64 sampleBytes * (int64 ni * int64 inCount + total * int64 no + int64 no * int64 outCount)
         if ni <> channels || (ni <> 3 && ni <> 4) || no <> 3 || grid < 2 || grid > 33 || inCount < 2 || outCount < 2 ||
-           total > 1000000L || required > int64 size then None else
+           total > 1000000L || required > int64 size ||
+           (sigType = "mft2" && (inCount > 4096 || outCount > 4096)) then None else
         let mutable p = offset + (if sigType = "mft1" then 48 else 52)
         let sample () =
             let v = if sampleBytes = 1 then float b.[p]/255.0 else float (u16 b p)/65535.0
@@ -183,17 +185,17 @@ module Icc =
             let v = clamp x * float (t.Length-1)
             let i = min (t.Length-2) (int v)
             t.[i] + (v-float i)*(t.[i+1]-t.[i])
-        let toPcs c0 c1 c2 c3 =
+        let transform c0 c1 c2 c3 =
+            let struct(c0,c1,c2) =
+                if inputXyz then
+                    struct(matrix.[0]*c0+matrix.[1]*c1+matrix.[2]*c2,
+                           matrix.[3]*c0+matrix.[4]*c1+matrix.[5]*c2,
+                           matrix.[6]*c0+matrix.[7]*c1+matrix.[8]*c2)
+                else struct(c0,c1,c2)
             let x0 = table inTables.[0] c0
-            let x1 = if ni > 1 then table inTables.[1] c1 else 0.0
-            let x2 = if ni > 2 then table inTables.[2] c2 else 0.0
+            let x1 = table inTables.[1] c1
+            let x2 = table inTables.[2] c2
             let x3 = if ni > 3 then table inTables.[3] c3 else 0.0
-            let struct(x0,x1,x2) =
-                if ni = 3 then
-                    struct(matrix.[0]*x0+matrix.[1]*x1+matrix.[2]*x2,
-                           matrix.[3]*x0+matrix.[4]*x1+matrix.[5]*x2,
-                           matrix.[6]*x0+matrix.[7]*x1+matrix.[8]*x2)
-                else struct(x0,x1,x2)
             let p0 = clamp x0 * float (grid-1)
             let p1 = clamp x1 * float (grid-1)
             let p2 = clamp x2 * float (grid-1)
@@ -221,14 +223,22 @@ module Icc =
                 out0 <- out0 + weight*clut.[index*3]
                 out1 <- out1 + weight*clut.[index*3+1]
                 out2 <- out2 + weight*clut.[index*3+2]
-            let scale = if pcs = "XYZ " then (if sampleBytes = 1 then 255.0/128.0 else 65535.0/32768.0) else 1.0
-            let a = table outTables.[0] out0 * scale
-            let b = table outTables.[1] out1 * scale
-            let c = table outTables.[2] out2 * scale
-            toPcs pcs sampleBytes a b c
-        Some { Channels = ni; ToPcs = Some toPcs; FromPcs = None; Transform = fun c0 c1 c2 c3 ->
-            let struct(x,y,z) = toPcs c0 c1 c2 c3
-            xyzD50ToRgb x y z }
+            struct(table outTables.[0] out0, table outTables.[1] out1, table outTables.[2] out2)
+        Some (sampleBytes, transform)
+
+    let private encodePcs pcs sampleBytes x y z =
+        if pcs = "XYZ " then
+            let scale = if sampleBytes = 1 then 128.0/255.0 else 32768.0/65535.0
+            struct(x*scale,y*scale,z*scale)
+        else
+            let inline f t =
+                if t > 216.0/24389.0 then Math.Pow(t,1.0/3.0)
+                else t * (841.0/108.0) + 4.0/29.0
+            let fx,fy,fz = f (x/0.9642), f y, f (z/0.8249)
+            let l,a,b = 116.0*fy-16.0, 500.0*(fx-fy), 200.0*(fy-fz)
+            if sampleBytes = 1 then struct(l/100.0, (a+128.0)/255.0, (b+128.0)/255.0)
+            else struct(l*65280.0/(100.0*65535.0),
+                        (a+128.0)*256.0/65535.0, (b+128.0)*256.0/65535.0)
 
     /// Parse an ICC input profile; never substitutes a device-space transform on failure.
     let tryParse (bytes: byte[]) =
@@ -256,7 +266,27 @@ module Icc =
                 if n < 20 || signature bytes p <> "XYZ " then None
                 else Some (s15Fixed bytes (p+8), s15Fixed bytes (p+12), s15Fixed bytes (p+16)))
         match tag "A2B0" with
-        | Some (p,n) -> lut bytes p n pcs channels
+        | Some (p,n) ->
+            lut bytes p n channels false |> Option.map (fun (sampleBytes, transform) ->
+                let toPcs c0 c1 c2 c3 =
+                    let struct(a,b,c) = transform c0 c1 c2 c3
+                    let scale = if pcs = "XYZ " then (if sampleBytes = 1 then 255.0/128.0 else 65535.0/32768.0) else 1.0
+                    toPcs pcs sampleBytes (a*scale) (b*scale) (c*scale)
+                let fromPcs =
+                    if channels <> 3 then None else
+                    tag "B2A0" |> Option.bind (fun (p,n) ->
+                        // Non-XYZ inputs require an identity matrix.
+                        let identity = n >= 48 && ([0..8] |> List.forall (fun i ->
+                            int32 (u32 bytes (p+12+4*i)) = (if i % 4 = 0 then 65536 else 0)))
+                        if pcs <> "XYZ " && not identity then None else
+                        lut bytes p n 3 (pcs = "XYZ ") |> Option.map (fun (width, inverse) ->
+                            fun x y z ->
+                                let struct(a,b,c) = encodePcs pcs width x y z
+                                inverse a b c 0.0))
+                { Channels = channels; ToPcs = Some toPcs; FromPcs = fromPcs
+                  Transform = fun c0 c1 c2 c3 ->
+                    let struct(x,y,z) = toPcs c0 c1 c2 c3
+                    xyzD50ToRgb x y z })
         | None ->
             match channels, pcs with
             | 1, "XYZ " ->
