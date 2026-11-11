@@ -227,9 +227,41 @@ let private predictorTests () =
         Predictors.tiffHorizontal diff 0 rowBytes 4 colors bits
         check (sprintf "tiffHorizontal %d" bits) (diff = raw)
 
+let private iccTests () =
+    // Deterministic ICC profiles; expected sRGB bytes come from LittleCMS 2,
+    // relative colorimetric without black-point compensation.
+    use stream = Reflection.Assembly.GetExecutingAssembly().GetManifestResourceStream("icc-profiles.json")
+    use data = System.Text.Json.JsonDocument.Parse stream
+    for item in data.RootElement.EnumerateArray() do
+        let name = item.GetProperty("name").GetString()
+        let bytes = Convert.FromBase64String(item.GetProperty("profile").GetString())
+        match Icc.tryParse bytes with
+        | None -> check (name + " ICC profile parsed") false
+        | Some profile ->
+            let samples = item.GetProperty("samples")
+            let expected = item.GetProperty("expected")
+            for i in 0 .. samples.GetArrayLength()-1 do
+                let input = samples.[i].EnumerateArray() |> Seq.map (fun n -> float (n.GetInt32()) / 255.0) |> Seq.toArray
+                let struct(r,g,b) = Icc.toRgb profile input
+                let actual = [|r;g;b|]
+                for channel in 0 .. 2 do
+                    let value = int (floor (actual.[channel]*255.0+0.5))
+                    check (sprintf "%s sample %d channel %d matches LittleCMS" name i channel)
+                        (abs(value - expected.[i].[channel].GetInt32()) <= 1)
+        check (name + " truncated ICC rejected") (Icc.tryParse bytes.[0..bytes.Length-5] |> Option.isNone)
+        let invalid = Array.copy bytes
+        invalid.[36] <- byte '!'
+        check (name + " invalid ICC signature rejected") (Icc.tryParse invalid |> Option.isNone)
+
+let runIcc () : int =
+    iccTests ()
+    printfn "ICC tests: %d checks, %d failures" checks failures
+    if failures = 0 then 0 else 1
+
 let run () : int =
     inflateTests ()
     lzwTests ()
     predictorTests ()
+    iccTests ()
     printfn "codec tests: %d checks, %d failures" checks failures
     if failures = 0 then 0 else 1

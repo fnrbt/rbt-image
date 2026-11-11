@@ -19,6 +19,7 @@ let private usage () =
     eprintfn "  regress [--timeout-ms t]                    decode tests/regressions/**/*.bin"
     eprintfn "  bench [--scalar-too] <dir>...               decode time per MP vs the native reference"
     eprintfn "  codec-test                                  unit tests of Inflate, Lzw and Predictors"
+    eprintfn "  icc-test                                    ICC transforms against LittleCMS reference samples"
     2
 
 [<EntryPoint>]
@@ -36,6 +37,7 @@ let main argv =
             (int (defaultArg (value "--to") "1000")) (int (defaultArg (value "--timeout-ms") "5000")) out
     | "regress" :: _ -> Fuzz.regress (repoRoot ()) (int (defaultArg (value "--timeout-ms") "10000"))
     | "codec-test" :: _ -> CodecTests.run ()
+    | "icc-test" :: _ -> CodecTests.runIcc ()
     | "bench" :: rest ->
         let dirs = rest |> List.filter (fun a -> not (a.StartsWith "--"))
         Bench.run (repoRoot ()) dirs (flag "--scalar-too")

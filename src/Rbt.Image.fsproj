@@ -13,9 +13,11 @@
     <Compile Include="Codecs/Core.fs" />
     <Compile Include="Codecs/PixelBuffer.fs" />
     <Compile Include="Codecs/Color.fs" />
+    <Compile Include="Codecs/Icc.fs" />
     <Compile Include="Codecs/Resample.fs" />
     <Compile Include="Codecs/BitReader.fs" />
     <Compile Include="Codecs/Huffman.fs" />
+    <Compile Include="Codecs/ArithmeticDecoder.fs" />
     <Compile Include="Codecs/Inflate.fs" />
     <Compile Include="Codecs/Lzw.fs" />
     <Compile Include="Codecs/Predictors.fs" />
@@ -36,5 +38,6 @@
   <ItemGroup>
     <Content Include="$(MSBuildProjectFullPath)" PackagePath="fable/" Pack="true" Visible="false" />
     <Content Include="@(Compile)" PackagePath="fable/%(RelativeDir)" Pack="true" Visible="false" />
+    <Content Include="licenses/*.txt" PackagePath="licenses/" Pack="true" Visible="false" />
   </ItemGroup>
 </Project>

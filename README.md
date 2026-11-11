@@ -37,8 +37,8 @@ match ImageDecoder.Decode(bytes, options) with
 
 ## Building blocks (`Rbt.Image.Codecs`)
 
-The codecs are made of public, reusable modules so other formats (PDF filters, later CCITT fax, JBIG2 and JPEG 2000)
-can be built from them. Codec functions raise `DecodeFailure` for a clean failure; `Codec.run` turns that into a `Result`.
+The codecs expose reusable modules for image formats and PDF filters. PDF-specific
+CCITT, JBIG2 and JPX filter implementations live in `rbt-pdf`; shared primitives live here.
 
 | Module | Contents |
 |---|---|
@@ -48,14 +48,24 @@ can be built from them. Codec functions raise `DecodeFailure` for a clean failur
 | `Resample.fs` | `fitSize`, area-averaging `downscale` |
 | `BitReader.fs` | `LsbBitReader` (DEFLATE, GIF LZW, VP8L), `MsbBitReader` (JPEG with marker handling, TIFF/PDF LZW) |
 | `Huffman.fs` | canonical Huffman tables from code lengths or JPEG counts, decodable from either bit order |
+| `ArithmeticDecoder.fs` | Context-adaptive QM/MQ arithmetic decoding shared by PDF JBIG2 and JPEG 2000 tier-1 decoding; `Decoder(data, start, endExclusive).ReadBit(contexts, index)` |
+| `Icc.fs` | ICC Gray/RGB matrix/TRC and RGB/CMYK `mft1`/`mft2` A2B0 LUT transforms to sRGB; `tryParse`, `components`, `toRgb` and allocation-free scalar `toRgbComponents` |
 | `Inflate.fs` | zlib and raw DEFLATE, into a fixed buffer or a bounded growing one (PNG, PDF FlateDecode) |
 | `Lzw.fs` | one LZW decoder for the GIF variant (LSB-first) and the TIFF/PDF variant (MSB-first, EarlyChange) |
 | `Predictors.fs` | PNG filters per row and over a buffer (PDF predictors 10-15), TIFF predictor 2 |
 | `Formats/Jpeg.fs` | JPEG files, and raw DCT streams (`decodeStream`, PDF DCTDecode) honouring the Adobe APP14 transform and a /ColorTransform override |
 
-Where future codecs go: CCITT fax (`Codecs/CcittFax.fs`, on `MsbBitReader`), JBIG2 (`Codecs/Jbig2.fs`, with an MQ
-arithmetic decoder `Codecs/MqDecoder.fs`, which JPEG 2000's tier-1 decoder also needs) and JPEG 2000
-(`Formats/Jpeg2000.fs`). None of them exists yet.
+The arithmetic decoder is an F# port of
+[PDF.js's JPEG 2000 Annex C implementation](https://github.com/mozilla/pdf.js/blob/v3.11.174/src/core/arithmetic_decoder.js).
+Its Apache-2.0 notice and license are retained in the source and `src/licenses/`.
+Adding a PDF filter does not add another general-purpose image decoding stack.
+
+ICC transforms are an opt-in building block, currently consumed by the PDF
+renderer. Profiles are parsed once; RGB/XYZ results use struct tuples. The
+converter handles D50 PCS conversion, response curves and legacy lut16 Lab
+encoding. Unsupported profile/tag formats and malformed profiles return `None`;
+the caller decides its format-specific fallback. PDF `/Range`, `/Decode` and
+`/Alternate` semantics do not belong in this library.
 
 ## Portability
 
@@ -75,6 +85,7 @@ All dotnet steps take a wrapper in `HEAVY` (for example `HEAVY="~/Dev/browser/to
 | `tools/fuzz.sh <n>` | mutation fuzzing per format: no crash, no hang, allocation within the budget |
 | `Rbt.Image.Tests regress` | the inputs the fuzzer found, kept under `tests/regressions` |
 | `Rbt.Image.Tests bench <dir>` | decode time per megapixel against the native reference |
+| `Rbt.Image.Tests icc-test` | Embedded deterministic profiles against independent LittleCMS sRGB samples, including LUT boundaries and malformed profile rejection |
 
 The corpus and its sources are described in `tests/corpus/README.md`.
 

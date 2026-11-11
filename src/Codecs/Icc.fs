@@ -1,0 +1,211 @@
+namespace Rbt.Image.Codecs
+
+open System
+
+/// ICC input profiles converted to display sRGB. Matrix/TRC profiles and lut8/lut16
+/// A2B0 profiles are supported; unsupported or malformed profiles return None.
+module Icc =
+    type Profile = private { Channels: int; Transform: float -> float -> float -> float -> struct(float * float * float) }
+
+    let components profile = profile.Channels
+    /// Input values are normalized ICC device components; output is encoded sRGB (0..1).
+    let toRgbComponents profile c0 c1 c2 c3 = profile.Transform c0 c1 c2 c3
+    let toRgb profile (values: float[]) =
+        if isNull values || values.Length <> profile.Channels then invalidArg "values" "ICC component count mismatch"
+        profile.Transform values.[0] (if profile.Channels > 1 then values.[1] else 0.0)
+            (if profile.Channels > 2 then values.[2] else 0.0) (if profile.Channels > 3 then values.[3] else 0.0)
+
+    let private clamp v = max 0.0 (min 1.0 v)
+    let private signature (b: byte[]) p =
+        String([| for i in p .. p+3 -> char b.[i] |])
+    let private u16 (b: byte[]) p = (int b.[p] <<< 8) ||| int b.[p+1]
+    let private u32 (b: byte[]) p =
+        (uint32 b.[p] <<< 24) ||| (uint32 b.[p+1] <<< 16) ||| (uint32 b.[p+2] <<< 8) ||| uint32 b.[p+3]
+    let private s15Fixed (b: byte[]) p = float (int32 (u32 b p)) / 65536.0
+    let private safe (b: byte[]) p n = p >= 0 && n >= 0 && p <= b.Length && n <= b.Length - p
+    let private srgb v = let x = clamp v in if x <= 0.0031308 then 12.92*x else 1.055 * Math.Pow(x, 1.0/2.4) - 0.055
+    // D50 PCS XYZ -> Bradford-adapted D65 linear sRGB (ICC sRGB profile).
+    let xyzD50ToRgb x y z =
+        struct(srgb (3.1338561*x - 1.6168667*y - 0.4906146*z),
+               srgb (-0.9787684*x + 1.9161415*y + 0.0334540*z),
+               srgb (0.0719453*x - 0.2289914*y + 1.4052427*z))
+    // Bradford chromatic adaptation from a profile media white to the D50 PCS white.
+    let adaptXYZToD50 (struct(wx,wy,wz)) x y z =
+        let inline coneX x y z = 0.8951*x+0.2664*y-0.1614*z
+        let inline coneY x y z = -0.7502*x+1.7135*y+0.0367*z
+        let inline coneZ x y z = 0.0389*x-0.0685*y+1.0296*z
+        let sx,sy,sz = coneX wx wy wz, coneY wx wy wz, coneZ wx wy wz
+        if sx <= 0.0 || sy <= 0.0 || sz <= 0.0 then struct(x,y,z) else
+        let cx = coneX x y z * coneX 0.9642 1.0 0.8249 / sx
+        let cy = coneY x y z * coneY 0.9642 1.0 0.8249 / sy
+        let cz = coneZ x y z * coneZ 0.9642 1.0 0.8249 / sz
+        struct(0.9869929*cx-0.1470543*cy+0.1599627*cz,
+               0.4323053*cx+0.5183603*cy+0.0492912*cz,
+               -0.0085287*cx+0.0400428*cy+0.9684867*cz)
+    let labToXyz (struct(wx,wy,wz)) l a b =
+        let fy = (l + 16.0) / 116.0
+        let fx = fy + a / 500.0
+        let fz = fy - b / 200.0
+        let inline inv t = if t > 6.0/29.0 then t*t*t else 3.0*(6.0/29.0)*(6.0/29.0)*(t - 4.0/29.0)
+        struct(wx*inv fx, wy*inv fy, wz*inv fz)
+    let private toPcs pcs sampleBytes a b c =
+        if pcs = "Lab " then
+            let struct(l,aa,bb) =
+                if sampleBytes = 2 then
+                    struct(a * 65535.0 * 100.0 / 65280.0,
+                           b * 65535.0 / 256.0 - 128.0,
+                           c * 65535.0 / 256.0 - 128.0)
+                else struct(a*100.0, b*255.0-128.0, c*255.0-128.0)
+            let struct(x,y,z) = labToXyz (struct(0.9642,1.0,0.8249)) l aa bb
+            xyzD50ToRgb x y z
+        else xyzD50ToRgb a b c
+
+    let private curve (b: byte[]) offset size =
+        if size < 12 || not (safe b offset size) then None else
+        match signature b offset with
+        | "curv" ->
+            let n = int (u32 b (offset+8))
+            if n < 0 || n > (size-12)/2 then None
+            elif n = 0 then Some clamp
+            elif n = 1 then
+                let gamma = float (u16 b (offset+12)) / 256.0
+                if gamma <= 0.0 then None else Some (fun x -> Math.Pow(clamp x, gamma))
+            else
+                let table = Array.init n (fun i -> float (u16 b (offset+12+2*i)) / 65535.0)
+                Some (fun x ->
+                    let p = clamp x * float (n-1)
+                    let i = min (n-2) (int p)
+                    table.[i] + (p-float i)*(table.[i+1]-table.[i]))
+        | "para" when size >= 16 ->
+            let kind = u16 b (offset+8)
+            let count = match kind with 0 -> 1 | 1 -> 3 | 2 -> 4 | 3 -> 5 | 4 -> 7 | _ -> 0
+            if count = 0 || size < 12+4*count then None else
+            let p = Array.init count (fun i -> s15Fixed b (offset+12+4*i))
+            if p.[0] <= 0.0 || (count >= 3 && p.[1] = 0.0) then None else
+            Some (fun x ->
+                let x = clamp x
+                let power v = Math.Pow(max 0.0 v, p.[0])
+                match kind with
+                | 0 -> power x
+                | 1 -> if x < -p.[2]/p.[1] then 0.0 else power (p.[1]*x+p.[2])
+                | 2 -> if x < -p.[2]/p.[1] then p.[3] else power (p.[1]*x+p.[2])+p.[3]
+                | 3 -> if x < p.[4] then p.[3]*x else power (p.[1]*x+p.[2])
+                | _ -> if x < p.[4] then p.[3]*x+p.[6] else power (p.[1]*x+p.[2])+p.[5])
+        | _ -> None
+
+    let private lut (b: byte[]) offset size pcs channels =
+        if size < 52 || not (safe b offset size) then None else
+        let sigType = signature b offset
+        if sigType <> "mft1" && sigType <> "mft2" then None else
+        let ni, no, grid = int b.[offset+8], int b.[offset+9], int b.[offset+10]
+        let inCount, outCount, sampleBytes =
+            if sigType = "mft1" then 256, 256, 1
+            elif size >= 52 then u16 b (offset+48), u16 b (offset+50), 2
+            else 0, 0, 2
+        let total = if ni <> channels || grid < 2 || grid > 33 then 1000001L else
+                    [1 .. ni] |> List.fold (fun n _ -> n * int64 grid) 1L
+        let required = 48L + (if sigType = "mft2" then 4L else 0L) +
+                       int64 sampleBytes * (int64 ni * int64 inCount + total * int64 no + int64 no * int64 outCount)
+        if ni <> channels || (ni <> 3 && ni <> 4) || no <> 3 || grid < 2 || grid > 33 || inCount < 2 || outCount < 2 ||
+           total > 1000000L || required > int64 size then None else
+        let mutable p = offset + (if sigType = "mft1" then 48 else 52)
+        let sample () =
+            let v = if sampleBytes = 1 then float b.[p]/255.0 else float (u16 b p)/65535.0
+            p <- p + sampleBytes
+            v
+        let inTables = Array.init ni (fun _ -> Array.init inCount (fun _ -> sample ()))
+        let clut = Array.init (int total * no) (fun _ -> sample ())
+        let outTables = Array.init no (fun _ -> Array.init outCount (fun _ -> sample ()))
+        let matrix = Array.init 9 (fun i -> s15Fixed b (offset+12+i*4))
+        let table (t: float[]) x =
+            let v = clamp x * float (t.Length-1)
+            let i = min (t.Length-2) (int v)
+            t.[i] + (v-float i)*(t.[i+1]-t.[i])
+        Some { Channels = ni; Transform = fun c0 c1 c2 c3 ->
+            let x0 = table inTables.[0] c0
+            let x1 = if ni > 1 then table inTables.[1] c1 else 0.0
+            let x2 = if ni > 2 then table inTables.[2] c2 else 0.0
+            let x3 = if ni > 3 then table inTables.[3] c3 else 0.0
+            let struct(x0,x1,x2) =
+                if ni = 3 then
+                    struct(matrix.[0]*x0+matrix.[1]*x1+matrix.[2]*x2,
+                           matrix.[3]*x0+matrix.[4]*x1+matrix.[5]*x2,
+                           matrix.[6]*x0+matrix.[7]*x1+matrix.[8]*x2)
+                else struct(x0,x1,x2)
+            let p0 = clamp x0 * float (grid-1)
+            let p1 = clamp x1 * float (grid-1)
+            let p2 = clamp x2 * float (grid-1)
+            let p3 = clamp x3 * float (grid-1)
+            let l0 = min (grid-2) (int p0)
+            let l1 = min (grid-2) (int p1)
+            let l2 = min (grid-2) (int p2)
+            let l3 = min (grid-2) (int p3)
+            let mutable out0 = 0.0
+            let mutable out1 = 0.0
+            let mutable out2 = 0.0
+            // First input varies slowest in ICC CLUT order.
+            let inline coordinate corner bit pos low =
+                let t = pos - float low
+                let upper = (corner &&& bit) <> 0
+                struct((if upper then t else 1.0-t), low + (if upper then 1 else 0))
+            for corner in 0 .. (1 <<< ni)-1 do
+                let struct(w0,i0) = coordinate corner 1 p0 l0
+                let struct(w1,i1) = coordinate corner 2 p1 l1
+                let struct(w2,i2) = coordinate corner 4 p2 l2
+                let struct(w3,i3) = if ni = 4 then coordinate corner 8 p3 l3 else struct(1.0,0)
+                let weight = w0*w1*w2*(if ni = 4 then w3 else 1.0)
+                let index = if ni = 4 then ((i0*grid+i1)*grid+i2)*grid+i3
+                            else (i0*grid+i1)*grid+i2
+                out0 <- out0 + weight*clut.[index*3]
+                out1 <- out1 + weight*clut.[index*3+1]
+                out2 <- out2 + weight*clut.[index*3+2]
+            let scale = if pcs = "XYZ " then (if sampleBytes = 1 then 255.0/128.0 else 65535.0/32768.0) else 1.0
+            let a = table outTables.[0] out0 * scale
+            let b = table outTables.[1] out1 * scale
+            let c = table outTables.[2] out2 * scale
+            toPcs pcs sampleBytes a b c }
+
+    /// Parse an ICC input profile; never substitutes a device-space transform on failure.
+    let tryParse (bytes: byte[]) =
+        if isNull bytes || bytes.Length < 132 then None else
+        let size = uint64 (u32 bytes 0)
+        if size < 132UL || size > uint64 bytes.Length || signature bytes 36 <> "acsp" ||
+           not (List.contains (signature bytes 12) ["scnr";"mntr";"prtr";"spac"]) then None else
+        let input = signature bytes 16
+        let channels = match input with "GRAY" -> 1 | "RGB " -> 3 | "CMYK" -> 4 | _ -> 0
+        let pcs = signature bytes 20
+        let tagCount = uint64 (u32 bytes 128)
+        if channels = 0 || (pcs <> "XYZ " && pcs <> "Lab ") || tagCount > (size-132UL)/12UL then None else
+        let tags =
+            [| for i in 0 .. int tagCount-1 do
+                let p = 132+12*i
+                let offset, length = uint64 (u32 bytes (p+4)), uint64 (u32 bytes (p+8))
+                if offset >= 128UL && length >= 12UL && offset+length <= size then
+                    yield signature bytes p, (int offset, int length) |]
+            |> Map.ofArray
+        let tag name = Map.tryFind name tags
+        let curveTag name = tag name |> Option.bind (fun (p,n) -> curve bytes p n)
+        let xyzTag name =
+            tag name |> Option.bind (fun (p,n) ->
+                if n < 20 || signature bytes p <> "XYZ " then None
+                else Some (s15Fixed bytes (p+8), s15Fixed bytes (p+12), s15Fixed bytes (p+16)))
+        match tag "A2B0" with
+        | Some (p,n) -> lut bytes p n pcs channels
+        | None ->
+            match channels, pcs with
+            | 1, "XYZ " ->
+                curveTag "kTRC" |> Option.map (fun trc ->
+                    let white = xyzTag "wtpt" |> Option.defaultValue (0.9642,1.0,0.8249)
+                    { Channels = 1; Transform = fun c0 _ _ _ ->
+                        let y = trc c0
+                        let wx,wy,wz = white
+                        let struct(x,y,z) = adaptXYZToD50 (struct(wx,wy,wz)) (wx*y) (wy*y) (wz*y)
+                        xyzD50ToRgb x y z })
+            | 3, "XYZ " ->
+                match curveTag "rTRC", curveTag "gTRC", curveTag "bTRC", xyzTag "rXYZ", xyzTag "gXYZ", xyzTag "bXYZ" with
+                | Some rt, Some gt, Some bt, Some (rx,ry,rz), Some (gx,gy,gz), Some (bx,by,bz) ->
+                    Some { Channels = 3; Transform = fun c0 c1 c2 _ ->
+                        let r,g,b = rt c0, gt c1, bt c2
+                        xyzD50ToRgb (rx*r+gx*g+bx*b) (ry*r+gy*g+by*b) (rz*r+gz*g+bz*b) }
+                | _ -> None
+            | _ -> None
