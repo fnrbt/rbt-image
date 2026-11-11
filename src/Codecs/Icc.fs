@@ -6,15 +6,16 @@ open System
 /// A2B0 profiles are supported; unsupported or malformed profiles return None.
 module Icc =
     type Transform3 = float -> float -> float -> struct(float * float * float)
+    type ForwardTransform = float -> float -> float -> float -> struct(float * float * float)
     type Profile =
         private
             { Channels: int
-              Transform: float -> float -> float -> float -> struct(float * float * float)
-              ToPcs: Transform3 option
+              Transform: ForwardTransform
+              ToPcs: ForwardTransform option
               FromPcs: Transform3 option }
 
     /// Unclipped D50 XYZ PCS transforms, available only where explicitly supported.
-    /// LUT profiles currently have no PCS capability; gray has no inverse.
+    /// LUT and gray profiles have no inverse.
     let tryToPcs profile = profile.ToPcs
     let tryFromPcs profile = profile.FromPcs
 
@@ -75,9 +76,8 @@ module Icc =
                            b * 65535.0 / 256.0 - 128.0,
                            c * 65535.0 / 256.0 - 128.0)
                 else struct(a*100.0, b*255.0-128.0, c*255.0-128.0)
-            let struct(x,y,z) = labToXyz (struct(0.9642,1.0,0.8249)) l aa bb
-            xyzD50ToRgb x y z
-        else xyzD50ToRgb a b c
+            labToXyz (struct(0.9642,1.0,0.8249)) l aa bb
+        else struct(a,b,c)
 
     let private curve (b: byte[]) offset size =
         if size < 12 || not (safe b offset size) then None else
@@ -183,7 +183,7 @@ module Icc =
             let v = clamp x * float (t.Length-1)
             let i = min (t.Length-2) (int v)
             t.[i] + (v-float i)*(t.[i+1]-t.[i])
-        Some { Channels = ni; ToPcs = None; FromPcs = None; Transform = fun c0 c1 c2 c3 ->
+        let toPcs c0 c1 c2 c3 =
             let x0 = table inTables.[0] c0
             let x1 = if ni > 1 then table inTables.[1] c1 else 0.0
             let x2 = if ni > 2 then table inTables.[2] c2 else 0.0
@@ -225,7 +225,10 @@ module Icc =
             let a = table outTables.[0] out0 * scale
             let b = table outTables.[1] out1 * scale
             let c = table outTables.[2] out2 * scale
-            toPcs pcs sampleBytes a b c }
+            toPcs pcs sampleBytes a b c
+        Some { Channels = ni; ToPcs = Some toPcs; FromPcs = None; Transform = fun c0 c1 c2 c3 ->
+            let struct(x,y,z) = toPcs c0 c1 c2 c3
+            xyzD50ToRgb x y z }
 
     /// Parse an ICC input profile; never substitutes a device-space transform on failure.
     let tryParse (bytes: byte[]) =
@@ -259,17 +262,17 @@ module Icc =
             | 1, "XYZ " ->
                 curveTag "kTRC" |> Option.map (fun trc ->
                     let white = xyzTag "wtpt" |> Option.defaultValue (0.9642,1.0,0.8249)
-                    let toPcs c0 _ _ =
+                    let toPcs c0 _ _ _ =
                         let y = trc c0
                         let wx,wy,wz = white
                         adaptXYZToD50 (struct(wx,wy,wz)) (wx*y) (wy*y) (wz*y)
                     { Channels = 1; ToPcs = Some toPcs; FromPcs = None; Transform = fun c0 _ _ _ ->
-                        let struct(x,y,z) = toPcs c0 0.0 0.0
+                        let struct(x,y,z) = toPcs c0 0.0 0.0 0.0
                         xyzD50ToRgb x y z })
             | 3, "XYZ " ->
                 match curveTag "rTRC", curveTag "gTRC", curveTag "bTRC", xyzTag "rXYZ", xyzTag "gXYZ", xyzTag "bXYZ" with
                 | Some rt, Some gt, Some bt, Some (rx,ry,rz), Some (gx,gy,gz), Some (bx,by,bz) ->
-                    let toPcs c0 c1 c2 =
+                    let toPcs c0 c1 c2 _ =
                         let r,g,b = rt c0, gt c1, bt c2
                         struct(rx*r+gx*g+bx*b, ry*r+gy*g+by*b, rz*r+gz*g+bz*b)
                     let determinant = rx*(gy*bz-by*gz) - gx*(ry*bz-by*rz) + bx*(ry*gz-gy*rz)
@@ -283,7 +286,7 @@ module Icc =
                                 struct(ri r, gi g, bi b))
                         | _ -> None
                     Some { Channels = 3; ToPcs = Some toPcs; FromPcs = fromPcs; Transform = fun c0 c1 c2 _ ->
-                        let struct(x,y,z) = toPcs c0 c1 c2
+                        let struct(x,y,z) = toPcs c0 c1 c2 0.0
                         xyzD50ToRgb x y z }
                 | _ -> None
             | _ -> None

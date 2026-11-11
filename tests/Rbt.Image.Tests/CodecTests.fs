@@ -227,6 +227,64 @@ let private predictorTests () =
         Predictors.tiffHorizontal diff 0 rowBytes 4 colors bits
         check (sprintf "tiffHorizontal %d" bits) (diff = raw)
 
+// ICC.1: lut8 XYZ uses u1.7 and lut16 XYZ uses u1.15. Construct a
+// two-point identity LUT whose X endpoint is 1.5, outside display sRGB.
+let private xyzLut bits channels =
+    let sampleBytes = bits / 8
+    let entries = if bits = 8 then 256 else 2
+    let gridSize = 1 <<< channels
+    let offset = 144
+    let header = if bits = 8 then 48 else 52
+    let size = offset + header + sampleBytes * (channels*entries + gridSize*3 + 3*entries)
+    let bytes = Array.zeroCreate<byte> size
+    let u16 p n = bytes.[p] <- byte (n >>> 8); bytes.[p+1] <- byte n
+    let u32 p n =
+        bytes.[p] <- byte (n >>> 24); bytes.[p+1] <- byte (n >>> 16)
+        bytes.[p+2] <- byte (n >>> 8); bytes.[p+3] <- byte n
+    let sigAt p (s: string) = for i in 0..3 do bytes.[p+i] <- byte s.[i]
+    u32 0 size
+    sigAt 12 "scnr"; sigAt 16 (if channels = 4 then "CMYK" else "RGB ")
+    sigAt 20 "XYZ "; sigAt 36 "acsp"; u32 128 1
+    sigAt 132 "A2B0"; u32 136 offset; u32 140 (size-offset)
+    sigAt offset (if bits = 8 then "mft1" else "mft2")
+    bytes.[offset+8] <- byte channels; bytes.[offset+9] <- 3uy; bytes.[offset+10] <- 2uy
+    for i in 0..2 do u32 (offset+12+16*i) 65536
+    if bits = 16 then
+        u16 (offset+48) entries
+        u16 (offset+50) entries
+    let mutable pos = offset+header
+    let sample n =
+        if bits = 8 then bytes.[pos] <- byte n else u16 pos n
+        pos <- pos+sampleBytes
+    let maxSample = if bits = 8 then 255 else 65535
+    for _ in 1..channels do
+        for i in 0..entries-1 do sample (i*maxSample/(entries-1))
+    let unitCode = if bits = 8 then 128 else 32768
+    for corner in 0..gridSize-1 do
+        let first = (corner &&& (1 <<< (channels-1))) <> 0
+        let last = (corner &&& 1) <> 0
+        sample (if (if channels = 4 then last else first) then 3*unitCode/2 else 0)
+        sample (unitCode/4)
+        sample (unitCode/8)
+    for _ in 1..3 do
+        for i in 0..entries-1 do sample (i*maxSample/(entries-1))
+    bytes
+
+let private xyzLutTests () =
+    for bits in [8;16] do
+        for channels in [3;4] do
+            let profile = Icc.tryParse (xyzLut bits channels) |> Option.get
+            let forward = Icc.tryToPcs profile |> Option.get
+            let struct(x,y,z) = forward 1.0 0.0 0.0 1.0
+            let struct(x0,_,_) = forward 0.0 0.0 0.0 0.0
+            let label = sprintf "mft%d XYZ %d-channel" bits channels
+            check (label + " u1 fixed-point PCS") (abs (x-1.5) < 1e-10 && abs (y-0.25) < 1e-10 && abs (z-0.125) < 1e-10)
+            check (label + " input changes X") (abs x0 < 1e-10)
+            check (label + " remains outside display gamut") (x > 1.0)
+            check (label + " no inverse") (Icc.tryFromPcs profile |> Option.isNone)
+            let struct(r,_,_) = Icc.toRgbComponents profile 1.0 0.0 0.0 1.0
+            check (label + " display clips") (abs (r-1.0) < 1e-12)
+
 let private iccTests () =
     // Deterministic ICC profiles; expected sRGB bytes come from LittleCMS 2,
     // relative colorimetric without black-point compensation.
@@ -251,17 +309,33 @@ let private iccTests () =
             match Icc.tryToPcs profile, Icc.tryFromPcs profile with
             | Some toPcs, Some fromPcs when name = "rgb-swapped" ->
                 let r, g, b = 0.2, 0.7, 0.9
-                let struct(x,y,z) = toPcs r g b
+                let struct(x,y,z) = toPcs r g b 0.0
                 let struct(rr,gg,bb) = fromPcs x y z
                 check "RGB matrix PCS inverse round trip"
                     (abs (rr-r) < 1e-8 && abs (gg-g) < 1e-8 && abs (bb-b) < 1e-8)
-            | Some _, None when name = "gray-linear" -> ()
-            | None, None when name = "cmyk-mft1" || name = "cmyk-mft2" -> ()
+                let struct(px,py,pz) = toPcs 1.0 0.0 0.0 0.0
+                // The fixture's red column is the fixed-point green primary.
+                check "RGB matrix forward PCS primary"
+                    (abs (px - 0.3851) < 0.00001 && abs (py - 0.7169) < 0.00001 && abs (pz - 0.0971) < 0.00001)
+            | Some toPcs, None when name = "gray-linear" ->
+                let struct(x,y,z) = toPcs 0.5 0.0 0.0 0.0
+                check "gray PCS D50 midpoint" (abs (x-0.4821) < 0.0001 && abs (y-0.5) < 0.0001 && abs (z-0.41245) < 0.0001)
+            | Some toPcs, None when name = "cmyk-mft1" || name = "cmyk-mft2" ->
+                let struct(x0,y0,z0) = toPcs 0.0 0.0 0.0 0.0
+                let struct(x,y,z) = toPcs 0.0 0.0 0.0 1.0
+                // ICC v2 Lab encoding: lut8 neutral is 128; lut16
+                // 0xff00 is L*=100 and 0x8080 is a*=b*=0.5.
+                let tint = if name = "cmyk-mft2" then 0.5 else 0.0
+                let expectedX = 0.9642 * pown (1.0 + tint/500.0) 3
+                let expectedZ = 0.8249 * pown (1.0 - tint/200.0) 3
+                check (name + " Lab white PCS") (abs (x-expectedX) < 1e-9 && abs (y-1.0) < 1e-9 && abs (z-expectedZ) < 1e-9)
+                check (name + " fourth input affects PCS") (y0 < 0.000001 && y-y0 > 0.99 && x0 < x && z0 < z)
             | _ -> check (name + " PCS capability") false
         check (name + " truncated ICC rejected") (Icc.tryParse bytes.[0..bytes.Length-5] |> Option.isNone)
         let invalid = Array.copy bytes
         invalid.[36] <- byte '!'
         check (name + " invalid ICC signature rejected") (Icc.tryParse invalid |> Option.isNone)
+    xyzLutTests ()
 
 let runIcc () : int =
     iccTests ()
