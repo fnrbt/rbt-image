@@ -248,6 +248,16 @@ let private iccTests () =
                     let value = int (floor (actual.[channel]*255.0+0.5))
                     check (sprintf "%s sample %d channel %d matches LittleCMS" name i channel)
                         (abs(value - expected.[i].[channel].GetInt32()) <= 1)
+            match Icc.tryToPcs profile, Icc.tryFromPcs profile with
+            | Some toPcs, Some fromPcs when name = "rgb-swapped" ->
+                let r, g, b = 0.2, 0.7, 0.9
+                let struct(x,y,z) = toPcs r g b
+                let struct(rr,gg,bb) = fromPcs x y z
+                check "RGB matrix PCS inverse round trip"
+                    (abs (rr-r) < 1e-8 && abs (gg-g) < 1e-8 && abs (bb-b) < 1e-8)
+            | Some _, None when name = "gray-linear" -> ()
+            | None, None when name = "cmyk-mft1" || name = "cmyk-mft2" -> ()
+            | _ -> check (name + " PCS capability") false
         check (name + " truncated ICC rejected") (Icc.tryParse bytes.[0..bytes.Length-5] |> Option.isNone)
         let invalid = Array.copy bytes
         invalid.[36] <- byte '!'

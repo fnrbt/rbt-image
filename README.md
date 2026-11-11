@@ -67,6 +67,15 @@ encoding. Unsupported profile/tag formats and malformed profiles return `None`;
 the caller decides its format-specific fallback. PDF `/Range`, `/Decode` and
 `/Alternate` semantics do not belong in this library.
 
+`tryToPcs` exposes unclipped D50 XYZ for Gray/RGB matrix/TRC profiles;
+`tryFromPcs` exposes the inverse for invertible RGB matrices with supported
+monotone curves. Identity, gamma, strictly increasing sampled curves and
+continuous monotone parametric types 3/4 are supported for inversion.
+LUT profiles have no PCS capability, and Gray has no inverse: callers receive
+`None`, not an sRGB round-trip approximation. `rgbToXyzD50` supplies the display
+sRGB forward transform. These scalar APIs let a compositor preserve wide-gamut
+source colors until the destination blending space is selected.
+
 ## Portability
 
 The package ships its sources under `fable/`. The public API uses `byte[]` with offset/length (no Span). The portable

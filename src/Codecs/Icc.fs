@@ -5,7 +5,18 @@ open System
 /// ICC input profiles converted to display sRGB. Matrix/TRC profiles and lut8/lut16
 /// A2B0 profiles are supported; unsupported or malformed profiles return None.
 module Icc =
-    type Profile = private { Channels: int; Transform: float -> float -> float -> float -> struct(float * float * float) }
+    type Transform3 = float -> float -> float -> struct(float * float * float)
+    type Profile =
+        private
+            { Channels: int
+              Transform: float -> float -> float -> float -> struct(float * float * float)
+              ToPcs: Transform3 option
+              FromPcs: Transform3 option }
+
+    /// Unclipped D50 XYZ PCS transforms, available only where explicitly supported.
+    /// LUT profiles currently have no PCS capability; gray has no inverse.
+    let tryToPcs profile = profile.ToPcs
+    let tryFromPcs profile = profile.FromPcs
 
     let components profile = profile.Channels
     /// Input values are normalized ICC device components; output is encoded sRGB (0..1).
@@ -29,6 +40,14 @@ module Icc =
         struct(srgb (3.1338561*x - 1.6168667*y - 0.4906146*z),
                srgb (-0.9787684*x + 1.9161415*y + 0.0334540*z),
                srgb (0.0719453*x - 0.2289914*y + 1.4052427*z))
+
+    /// Encoded sRGB to D50 XYZ, without clipping the resulting PCS coordinates.
+    let rgbToXyzD50 r g b =
+        let linear v = let v = clamp v in if v <= 0.04045 then v / 12.92 else Math.Pow((v + 0.055) / 1.055, 2.4)
+        let r,g,b = linear r, linear g, linear b
+        struct(0.4360747*r + 0.3850649*g + 0.1430804*b,
+               0.2225045*r + 0.7168786*g + 0.0606169*b,
+               0.0139322*r + 0.0971045*g + 0.7141733*b)
     // Bradford chromatic adaptation from a profile media white to the D50 PCS white.
     let adaptXYZToD50 (struct(wx,wy,wz)) x y z =
         let inline coneX x y z = 0.8951*x+0.2664*y-0.1614*z
@@ -93,6 +112,49 @@ module Icc =
                 | _ -> if x < p.[4] then p.[3]*x+p.[6] else power (p.[1]*x+p.[2])+p.[5])
         | _ -> None
 
+    // An inverse is exposed only for curves whose inverse is known analytically.
+    // Flat or non-monotonic sampled curves do not define a unique inverse.
+    let private inverseCurve (b: byte[]) offset size =
+        if size < 12 || not (safe b offset size) then None else
+        match signature b offset with
+        | "curv" ->
+            let n = int (u32 b (offset+8))
+            if n < 0 || n > (size-12)/2 then None
+            elif n = 0 then Some clamp
+            elif n = 1 then
+                let gamma = float (u16 b (offset+12)) / 256.0
+                if gamma <= 0.0 then None else Some (fun x -> Math.Pow(clamp x, 1.0/gamma))
+            else
+                let table = Array.init n (fun i -> float (u16 b (offset+12+2*i)) / 65535.0)
+                if [1 .. n-1] |> List.exists (fun i -> table.[i] <= table.[i-1]) then None
+                else Some (fun x ->
+                    if x <= table.[0] then 0.0
+                    elif x >= table.[n-1] then 1.0
+                    else
+                        let mutable lo = 0
+                        let mutable hi = n-1
+                        while hi-lo > 1 do
+                            let mid = (lo+hi)/2
+                            if table.[mid] <= x then lo <- mid else hi <- mid
+                        (float lo + (x-table.[lo])/(table.[hi]-table.[lo])) / float (n-1))
+        | "para" when size >= 16 && u16 b (offset+8) = 0 ->
+            let gamma = s15Fixed b (offset+12)
+            if gamma <= 0.0 then None else Some (fun x -> Math.Pow(clamp x, 1.0/gamma))
+        | "para" when size >= 32 && (u16 b (offset+8) = 3 || u16 b (offset+8) = 4) ->
+            let kind = u16 b (offset+8)
+            if kind = 4 && size < 40 then None else
+            let g,a,c,slope,d = s15Fixed b (offset+12), s15Fixed b (offset+16), s15Fixed b (offset+20), s15Fixed b (offset+24), s15Fixed b (offset+28)
+            let e,f = if kind = 4 then s15Fixed b (offset+32), s15Fixed b (offset+36) else 0.0,0.0
+            if g <= 0.0 || a <= 0.0 || slope <= 0.0 || d < 0.0 || d > 1.0 || a*d+c < 0.0 then None
+            else
+                let lower = slope*d+f
+                let upper = Math.Pow(a*d+c,g)+e
+                if abs (lower-upper) > 0.0001 then None
+                else Some (fun y ->
+                    if y < lower then clamp ((y-f)/slope)
+                    else clamp ((Math.Pow(max 0.0 (y-e),1.0/g)-c)/a))
+        | _ -> None
+
     let private lut (b: byte[]) offset size pcs channels =
         if size < 52 || not (safe b offset size) then None else
         let sigType = signature b offset
@@ -121,7 +183,7 @@ module Icc =
             let v = clamp x * float (t.Length-1)
             let i = min (t.Length-2) (int v)
             t.[i] + (v-float i)*(t.[i+1]-t.[i])
-        Some { Channels = ni; Transform = fun c0 c1 c2 c3 ->
+        Some { Channels = ni; ToPcs = None; FromPcs = None; Transform = fun c0 c1 c2 c3 ->
             let x0 = table inTables.[0] c0
             let x1 = if ni > 1 then table inTables.[1] c1 else 0.0
             let x2 = if ni > 2 then table inTables.[2] c2 else 0.0
@@ -185,6 +247,7 @@ module Icc =
             |> Map.ofArray
         let tag name = Map.tryFind name tags
         let curveTag name = tag name |> Option.bind (fun (p,n) -> curve bytes p n)
+        let inverseCurveTag name = tag name |> Option.bind (fun (p,n) -> inverseCurve bytes p n)
         let xyzTag name =
             tag name |> Option.bind (fun (p,n) ->
                 if n < 20 || signature bytes p <> "XYZ " then None
@@ -196,16 +259,31 @@ module Icc =
             | 1, "XYZ " ->
                 curveTag "kTRC" |> Option.map (fun trc ->
                     let white = xyzTag "wtpt" |> Option.defaultValue (0.9642,1.0,0.8249)
-                    { Channels = 1; Transform = fun c0 _ _ _ ->
+                    let toPcs c0 _ _ =
                         let y = trc c0
                         let wx,wy,wz = white
-                        let struct(x,y,z) = adaptXYZToD50 (struct(wx,wy,wz)) (wx*y) (wy*y) (wz*y)
+                        adaptXYZToD50 (struct(wx,wy,wz)) (wx*y) (wy*y) (wz*y)
+                    { Channels = 1; ToPcs = Some toPcs; FromPcs = None; Transform = fun c0 _ _ _ ->
+                        let struct(x,y,z) = toPcs c0 0.0 0.0
                         xyzD50ToRgb x y z })
             | 3, "XYZ " ->
                 match curveTag "rTRC", curveTag "gTRC", curveTag "bTRC", xyzTag "rXYZ", xyzTag "gXYZ", xyzTag "bXYZ" with
                 | Some rt, Some gt, Some bt, Some (rx,ry,rz), Some (gx,gy,gz), Some (bx,by,bz) ->
-                    Some { Channels = 3; Transform = fun c0 c1 c2 _ ->
+                    let toPcs c0 c1 c2 =
                         let r,g,b = rt c0, gt c1, bt c2
-                        xyzD50ToRgb (rx*r+gx*g+bx*b) (ry*r+gy*g+by*b) (rz*r+gz*g+bz*b) }
+                        struct(rx*r+gx*g+bx*b, ry*r+gy*g+by*b, rz*r+gz*g+bz*b)
+                    let determinant = rx*(gy*bz-by*gz) - gx*(ry*bz-by*rz) + bx*(ry*gz-gy*rz)
+                    let fromPcs =
+                        match inverseCurveTag "rTRC", inverseCurveTag "gTRC", inverseCurveTag "bTRC" with
+                        | Some ri, Some gi, Some bi when abs determinant > 1e-12 ->
+                            Some (fun x y z ->
+                                let r = ((gy*bz-by*gz)*x + (bx*gz-gx*bz)*y + (gx*by-bx*gy)*z) / determinant
+                                let g = ((by*rz-ry*bz)*x + (rx*bz-bx*rz)*y + (bx*ry-rx*by)*z) / determinant
+                                let b = ((ry*gz-gy*rz)*x + (gx*rz-rx*gz)*y + (rx*gy-gx*ry)*z) / determinant
+                                struct(ri r, gi g, bi b))
+                        | _ -> None
+                    Some { Channels = 3; ToPcs = Some toPcs; FromPcs = fromPcs; Transform = fun c0 c1 c2 _ ->
+                        let struct(x,y,z) = toPcs c0 c1 c2
+                        xyzD50ToRgb x y z }
                 | _ -> None
             | _ -> None
