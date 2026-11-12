@@ -574,6 +574,41 @@ let private iccTests () =
     inverseLutTests ()
     cmykInverseLutTests ()
 
+let private jpegHeaderTests () =
+    let sof = [| 0xFFuy; 0xC0uy; 0uy; 17uy; 8uy; 0uy; 2uy; 0uy; 3uy; 3uy
+                 1uy; 0x11uy; 0uy; 2uy; 0x11uy; 0uy; 3uy; 0x11uy; 0uy |]
+    let sos = [| 0xFFuy; 0xDAuy; 0uy; 12uy; 3uy; 1uy; 0uy; 2uy; 0uy; 3uy; 0uy; 0uy; 63uy; 0uy |]
+    let segment marker (payload: byte[]) =
+        Array.concat [ [| 0xFFuy; marker; byte ((payload.Length + 2) >>> 8); byte (payload.Length + 2) |]; payload ]
+    let eoi = [| 0xFFuy; 0xD9uy |]
+    let jpeg extra = Array.concat [ [| 0xFFuy; 0xD8uy |]; sof; extra; sos; eoi ]
+    let inspect = Rbt.Image.Formats.Jpeg.inspect
+    let basic = inspect (jpeg [||])
+    check "jpeg header dimensions and transform" (basic.Width = 3 && basic.Height = 2 && basic.Components = 3 && basic.ColorTransform = 1 && not basic.HasExif && not basic.HasIccProfile)
+    let exif = segment 0xE1uy (Text.Encoding.ASCII.GetBytes("Exif\000\000"))
+    let icc = segment 0xE2uy (Text.Encoding.ASCII.GetBytes("ICC_PROFILE\000"))
+    let metadata = inspect (jpeg (Array.append exif icc))
+    check "jpeg metadata after SOF" (metadata.HasExif && metadata.HasIccProfile)
+    let rejected bytes =
+        try inspect bytes |> ignore; false with _ -> true
+    check "jpeg truncated segment rejected" (rejected (jpeg [| 0xFFuy; 0xE1uy; 0xFFuy; 0xFFuy |]))
+    check "jpeg unknown application metadata rejected" (rejected (jpeg (segment 0xE1uy [| 1uy |])))
+    let prefix = Array.concat [ [| 0xFFuy; 0xD8uy |]; sof; sos; [| 42uy; 0xFFuy; 0uy; 0xE1uy; 0xFFuy; 0xD0uy; 7uy |] ]
+    check "jpeg late EXIF rejected" (rejected (Array.concat [ prefix; exif; eoi ]))
+    check "jpeg late ICC rejected" (rejected (Array.concat [ prefix; icc; eoi ]))
+    check "jpeg missing EOI rejected" (rejected prefix)
+    let progressive = Array.copy sof
+    progressive.[1] <- 0xC2uy
+    let dc = [| 0xFFuy; 0xDAuy; 0uy; 12uy; 3uy; 1uy; 0uy; 2uy; 0uy; 3uy; 0uy; 0uy; 0uy; 0uy |]
+    let ac = [| 0xFFuy; 0xDAuy; 0uy; 8uy; 1uy; 1uy; 0uy; 1uy; 63uy; 0uy |]
+    let multiscan = Array.concat [ [| 0xFFuy; 0xD8uy |]; progressive; dc
+                                   [| 1uy; 0xFFuy; 0uy; 0xE1uy; 0xFFuy; 0xD0uy; 2uy |]
+                                   ac; [| 3uy; 0xFFuy; 0xFFuy; 0xD1uy; 4uy |]; eoi ]
+    check "jpeg progressive multiple scans and entropy boundaries" ((inspect multiscan).Width = 3)
+    let badSof = Array.copy sof
+    badSof.[4] <- 12uy
+    check "jpeg unsupported precision rejected" (rejected (Array.concat [ [| 0xFFuy; 0xD8uy |]; badSof; sos ]))
+
 let runIcc () : int =
     iccTests ()
     printfn "ICC tests: %d checks, %d failures" checks failures
@@ -583,6 +618,7 @@ let run () : int =
     inflateTests ()
     lzwTests ()
     predictorTests ()
+    jpegHeaderTests ()
     iccTests ()
     printfn "codec tests: %d checks, %d failures" checks failures
     if failures = 0 then 0 else 1

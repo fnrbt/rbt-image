@@ -36,6 +36,17 @@ type JpegComponents =
       /// EXIF orientation (1..8) found in APP1, 1 if none. Not applied to Data.
       Orientation: int }
 
+/// Stored JPEG dimensions and colour metadata, without decoding image samples.
+type JpegHeader =
+    { Width: int
+      Height: int
+      Components: int
+      Orientation: int
+      HasExif: bool
+      HasIccProfile: bool
+      AdobeTransform: int
+      ColorTransform: int }
+
 // ---- Tables -------------------------------------------------------------------------------
 
 /// Zigzag index to natural (row-major) index, padded with 63 so that a corrupt run past
@@ -477,6 +488,83 @@ let private readMarker (st: State) (p: int) : int * int =
                 result <- int data.[r]
                 q <- r + 1
     result, q
+
+/// Inspect the marker stream through EOI without allocating planes or decoding entropy.
+/// Unrecognized or post-scan application metadata is rejected as browser-ambiguous.
+let inspect (data: byte[]) : JpegHeader =
+    let st = State(data, 0, data.Length)
+    if data.Length < 2 || data.[0] <> 0xFFuy || data.[1] <> 0xD8uy then
+        invalid "jpeg: missing SOI"
+    let mutable p = 2
+    let mutable scanSeen = false
+    let mutable ended = false
+    let entropy = Reader(data, data.Length)
+    let mutable hasExif = false
+    let mutable hasIcc = false
+    while not ended do
+        if p >= st.Fin || data.[p] <> 0xFFuy then invalid "jpeg: expected marker"
+        let mutable marker = p + 1
+        while marker < st.Fin && data.[marker] = 0xFFuy do
+            marker <- marker + 1
+        if marker >= st.Fin then truncated ()
+        if data.[marker] = 0uy then invalid "jpeg: stuffed byte outside scan"
+        let code, q = readMarker st p
+        if code < 0 || q < 2 || data.[q - 2] <> 0xFFuy then truncated ()
+        if code = 0xD9 then
+            if not scanSeen then invalid "jpeg: EOI before scan"
+            ended <- true
+        else
+            if code = 0xD8 || code = 0x01 || (code >= 0xD0 && code <= 0xD7) then
+                invalid "jpeg: unexpected marker outside scan"
+            let len = u16 st q
+            if len < 2 then invalid "jpeg: bad marker length"
+            if len > st.Fin - q then truncated ()
+            let fin = q + len
+            let b = q + 2
+            p <- fin
+            match code with
+            | c when c >= 0xC0 && c <= 0xCF && c <> 0xC4 && c <> 0xC8 && c <> 0xCC ->
+                parseSof st b (len - 2) c
+            | 0xDA ->
+                if not st.SofSeen || fin - b < 4 then invalid "jpeg: bad SOS"
+                let ns = u8 st b
+                if ns < 1 || ns > st.Comps.Length || fin - b <> 4 + 2 * ns then invalid "jpeg: bad SOS"
+                scanSeen <- true
+                entropy.Pos <- fin
+                entropy.Marker <- -1
+                let mutable next = nextMarker entropy
+                while next >= 0xD0 && next <= 0xD7 do
+                    consumeMarker entropy
+                    next <- nextMarker entropy
+                if next = 0x100 then truncated ()
+                p <- entropy.Pos
+            | c when scanSeen && c >= 0xE0 && c <= 0xEF ->
+                unsupported "jpeg: application metadata after scan"
+            | 0xE0 when startsWith st b fin "JFIF\000" -> parseApp st code b fin
+            | 0xE1 when startsWith st b fin "Exif\000\000" ->
+                hasExif <- true
+                st.Orientation <- Exif.orientation data (b + 6) (fin - b - 6)
+            | 0xE2 when startsWith st b fin "ICC_PROFILE\000" -> hasIcc <- true
+            | 0xEE when fin - b >= 12 && startsWith st b fin "Adobe" ->
+                if st.Adobe >= 0 then invalid "jpeg: duplicate Adobe marker"
+                parseApp st code b fin
+                if st.Adobe > 2 then unsupported "jpeg: Adobe transform"
+            | c when c >= 0xE0 && c <= 0xEF -> unsupported "jpeg: unrecognized application metadata"
+            | 0xC4 | 0xDB | 0xDD | 0xFE -> ()
+            | _ -> unsupported "jpeg: unsupported marker"
+    for i in 0 .. st.Comps.Length - 1 do
+        for j in 0 .. i - 1 do
+            if st.Comps.[i].Id = st.Comps.[j].Id then invalid "jpeg: duplicate component identifier"
+    if st.Comps.Length = 3 && (st.Adobe = 2 || (st.Jfif && st.Adobe = 0)) then
+        unsupported "jpeg: ambiguous colour metadata"
+    { Width = st.Width
+      Height = st.Height
+      Components = st.Comps.Length
+      Orientation = st.Orientation
+      HasExif = hasExif
+      HasIccProfile = hasIcc
+      AdobeTransform = st.Adobe
+      ColorTransform = (match colorSpace st with YCbCr | Ycck -> 1 | _ -> 0) }
 
 // ---- Setup -------------------------------------------------------------------------------
 

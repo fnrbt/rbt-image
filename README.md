@@ -53,12 +53,21 @@ CCITT, JBIG2 and JPX filter implementations live in `rbt-pdf`; shared primitives
 | `Inflate.fs` | zlib and raw DEFLATE, into a fixed buffer or a bounded growing one (PNG, PDF FlateDecode) |
 | `Lzw.fs` | one LZW decoder for the GIF variant (LSB-first) and the TIFF/PDF variant (MSB-first, EarlyChange) |
 | `Predictors.fs` | PNG filters per row and over a buffer (PDF predictors 10-15), TIFF predictor 2 |
-| `Formats/Jpeg.fs` | JPEG files, and raw DCT streams (`decodeStream`, PDF DCTDecode) honouring the Adobe APP14 transform and a /ColorTransform override |
+| `Formats/Jpeg.fs` | JPEG files, raw DCT streams (`decodeStream`, PDF DCTDecode), and metadata-only `inspect` with stored dimensions, components, EXIF/ICC presence and Adobe/default colour transforms |
 
 The arithmetic decoder is an F# port of
 [PDF.js's JPEG 2000 Annex C implementation](https://github.com/mozilla/pdf.js/blob/v3.11.174/src/core/arithmetic_decoder.js).
 Its Apache-2.0 notice and license are retained in the source and `src/licenses/`.
 Adding a PDF filter does not add another general-purpose image decoding stack.
+
+`Jpeg.inspect bytes` scans markers through EOI without decoding entropy or allocating
+image planes. It returns stored dimensions and component count, not EXIF-rotated
+display dimensions. It rejects unsupported precision, malformed marker structure,
+ambiguous application metadata and application metadata after the first scan;
+ordinary progressive scans and restart markers are supported. Use
+`Codec.run (fun () -> Jpeg.inspect bytes)` to obtain a `Result`.
+This inspection supports guarded platform decoding; PDF color-space, mask and
+`/Decode` eligibility remains the PDF consumer's responsibility.
 
 ICC transforms are an opt-in building block, currently consumed by the PDF
 renderer. Profiles are parsed once; RGB/XYZ results use struct tuples. The
