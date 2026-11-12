@@ -49,7 +49,7 @@ CCITT, JBIG2 and JPX filter implementations live in `rbt-pdf`; shared primitives
 | `BitReader.fs` | `LsbBitReader` (DEFLATE, GIF LZW, VP8L), `MsbBitReader` (JPEG with marker handling, TIFF/PDF LZW) |
 | `Huffman.fs` | canonical Huffman tables from code lengths or JPEG counts, decodable from either bit order |
 | `ArithmeticDecoder.fs` | Context-adaptive QM/MQ arithmetic decoding shared by PDF JBIG2 and JPEG 2000 tier-1 decoding; `Decoder(data, start, endExclusive).ReadBit(contexts, index)` |
-| `Icc.fs` | ICC Gray/RGB matrix/TRC and RGB/CMYK `mft1`/`mft2` A2B0 LUT transforms to sRGB, plus RGB B2A0 LUT inverses; `tryParse`, `components`, `toRgb` and allocation-free scalar `toRgbComponents` |
+| `Icc.fs` | ICC Gray/RGB matrix/TRC and RGB/CMYK `mft1`/`mft2` A2B0 LUT transforms to sRGB, explicit RGB/CMYK B2A0 LUT inverses; `tryParse`, `components`, `toRgb`, and allocation-free scalar `toRgbComponents` / `tryFromPcs4` |
 | `Inflate.fs` | zlib and raw DEFLATE, into a fixed buffer or a bounded growing one (PNG, PDF FlateDecode) |
 | `Lzw.fs` | one LZW decoder for the GIF variant (LSB-first) and the TIFF/PDF variant (MSB-first, EarlyChange) |
 | `Predictors.fs` | PNG filters per row and over a buffer (PDF predictors 10-15), TIFF predictor 2 |
@@ -69,15 +69,20 @@ the caller decides its format-specific fallback. PDF `/Range`, `/Decode` and
 
 `tryToPcs` takes four scalar device components (unused components are zero) and
 exposes unclipped D50 XYZ for Gray/RGB matrix/TRC and RGB/CMYK mft1/mft2 A2B0
-profiles. `tryFromPcs` exposes the inverse for invertible RGB matrices with supported
-monotone curves, and explicit RGB `mft1`/`mft2` B2A0 LUTs with XYZ or legacy
-Lab PCS. Identity, gamma, strictly increasing sampled curves and continuous
-monotone parametric types 3/4 are supported for matrix inversion. Missing,
-malformed or unsupported B2A0 tags leave the forward LUT usable but expose no
-inverse. Gray and CMYK profiles have no inverse; LUT inversion is never
-approximated. `mAB`/`mBA` LUTs are not supported. `rgbToXyzD50` supplies the display sRGB forward
-transform. These scalar APIs let a compositor preserve wide-gamut source colors
-until the destination blending space is selected.
+profiles. `tryFromPcs` returns three normalized device values for invertible
+RGB matrices with supported monotone curves, and explicit RGB `mft1`/`mft2`
+B2A0 LUTs with XYZ or legacy Lab PCS. `tryFromPcs4` returns four normalized
+CMYK device values (including independent K) only when an explicit valid 3→4
+`mft1`/`mft2` B2A0 LUT exists. Both inverse APIs take unclipped D50 XYZ and
+apply ICC PCS encoding, matrix (for XYZ), input tables, CLUT and output tables
+in profile order. LUT inputs outside table bounds are clamped. Identity,
+gamma, strictly increasing sampled curves and continuous monotone parametric
+types 3/4 are supported for RGB matrix inversion. Missing, malformed or
+unsupported B2A0 tags leave the forward LUT usable but expose no inverse;
+LUT inversion is never approximated. Gray has no inverse. `mAB`/`mBA` LUTs
+are not supported. `rgbToXyzD50` supplies the display sRGB forward transform.
+These scalar APIs let a compositor preserve wide-gamut source colors until
+the destination blending space is selected.
 
 ## Portability
 

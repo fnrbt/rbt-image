@@ -412,6 +412,114 @@ let private inverseLutTests () =
         let struct(x,_,_) = forward 1.0 0.0 0.0 0.0
         check (sprintf "mft%d forward ignores non-PCS matrix" bits) (abs (x-1.5) < 1e-10)
 
+// A genuine CMYK B2A0 fixture: three PCS inputs, four separate device outputs.
+// K comes from the reversed first CLUT axis and a nonlinear fourth output
+// table, so collapsing the output to RGB or misordering the tables fails.
+let private withCmykInverse bits pcs nonlinear =
+    let forward = xyzLut bits 4
+    let width = bits/8
+    let entries = if bits = 8 then 256 else 3
+    let header = if bits = 8 then 48 else 52
+    let invSize = header + width * (3*entries + 8*4 + 4*entries)
+    let invOffset = forward.Length + 12
+    let bytes = Array.zeroCreate<byte> (invOffset + invSize)
+    Array.blit forward 0 bytes 0 144
+    Array.blit forward 144 bytes 156 (forward.Length-144)
+    let u16 p n = bytes.[p] <- byte (n >>> 8); bytes.[p+1] <- byte n
+    let u32 p n =
+        bytes.[p] <- byte (n >>> 24); bytes.[p+1] <- byte (n >>> 16)
+        bytes.[p+2] <- byte (n >>> 8); bytes.[p+3] <- byte n
+    let sigAt p (s: string) = for i in 0..3 do bytes.[p+i] <- byte s.[i]
+    u32 0 bytes.Length; sigAt 20 pcs; u32 128 2; u32 136 156
+    sigAt 144 "B2A0"; u32 148 invOffset; u32 152 invSize
+    sigAt invOffset (if bits = 8 then "mft1" else "mft2")
+    bytes.[invOffset+8] <- 3uy; bytes.[invOffset+9] <- 4uy; bytes.[invOffset+10] <- 2uy
+    for i in 0..2 do u32 (invOffset+12+16*i) (if nonlinear && i = 0 then 32768 else 65536)
+    if bits = 16 then
+        u16 (invOffset+48) entries
+        u16 (invOffset+50) entries
+    let maximum = if bits = 8 then 255 else 65535
+    let mutable p = invOffset+header
+    let sample n =
+        if bits = 8 then bytes.[p] <- byte n else u16 p n
+        p <- p+width
+    for channel in 0..2 do
+        for i in 0..entries-1 do
+            let value =
+                if nonlinear && channel = 0 then
+                    if bits = 8 then (i*i+127)/255
+                    else if i = 1 then 16384 else i*maximum/2
+                else (i*maximum + (entries-1)/2)/(entries-1)
+            sample value
+    for corner in 0..7 do
+        for bit in [4;2;1] do
+            sample (if corner &&& bit <> 0 then maximum else 0)
+        sample (if corner &&& 4 = 0 then maximum else 0)
+    for channel in 0..3 do
+        for i in 0..entries-1 do
+            sample (if channel = 3 then
+                        if bits = 8 then (i*i+127)/255
+                        else if i = 1 then 16384 else i*maximum/2
+                    else (i*maximum + (entries-1)/2)/(entries-1))
+    bytes, invOffset
+
+let private cmykInverseLutTests () =
+    for bits in [8;16] do
+        let maximum = if bits = 8 then 255.0 else 65535.0
+        let unit = if bits = 8 then 128.0 else 32768.0
+        let bytes, offset = withCmykInverse bits "XYZ " false
+        let profile = Icc.tryParse bytes |> Option.get
+        let inverse = Icc.tryFromPcs4 profile |> Option.get
+        check (sprintf "mft%d CMYK has four-output inverse only" bits)
+            (Icc.components profile = 4 && Option.isSome (Icc.tryToPcs profile) &&
+             Option.isNone (Icc.tryFromPcs profile))
+        let struct(c,m,y,k) = inverse (0.75*maximum/unit) (0.25*maximum/unit) (0.5*maximum/unit)
+        let kExpected = if bits = 8 then 0.0625 else 0.125
+        let tolerance = if bits = 8 then 0.006 else 0.00004
+        check (sprintf "mft%d CMYK CLUT channels and fourth output table" bits)
+            (abs (c-0.75) < tolerance && abs (m-0.25) < tolerance &&
+             abs (y-0.5) < tolerance && abs (k-kExpected) < tolerance)
+        let ordered, _ = withCmykInverse bits "XYZ " true
+        let orderedInverse = Icc.tryParse ordered |> Option.get |> Icc.tryFromPcs4 |> Option.get
+        let struct(orderedC,_,_,orderedK) = orderedInverse (0.5*maximum/unit) 0.0 0.0
+        let orderedExpectedC, orderedExpectedK =
+            if bits = 8 then 0.0625, 0.87890625 else 0.125, 0.8125
+        check (sprintf "mft%d CMYK matrix then input curve then CLUT then output curve" bits)
+            (abs (orderedC-orderedExpectedC) < tolerance &&
+             abs (orderedK-orderedExpectedK) < tolerance)
+        let lab, labOffset = withCmykInverse bits "Lab " false
+        let labInverse = Icc.tryParse lab |> Option.get |> Icc.tryFromPcs4 |> Option.get
+        let struct(l,aa,bb,whiteK) = labInverse 0.9642 1.0 0.8249
+        let labMax = if bits = 8 then 1.0 else 65280.0/65535.0
+        let neutral = if bits = 8 then 128.0/255.0 else 32768.0/65535.0
+        let struct(blackL,_,_,blackK) = labInverse 0.0 0.0 0.0
+        let expectedWhiteK = if bits = 8 then 0.0 else (1.0-labMax)*0.5
+        check (sprintf "mft%d CMYK legacy Lab encoding and independent K" bits)
+            (abs (l-labMax) < tolerance && abs (aa-neutral) < tolerance &&
+             abs (bb-neutral) < tolerance && abs (whiteK-expectedWhiteK) < tolerance &&
+             abs blackL < tolerance && blackK = 1.0)
+        lab.[labOffset+13] <- 0uy
+        let badLab = Icc.tryParse lab |> Option.get
+        check (sprintf "mft%d CMYK Lab rejects nonidentity matrix without losing forward" bits)
+            (Option.isSome (Icc.tryToPcs badLab) && Option.isNone (Icc.tryFromPcs4 badLab))
+        for kind in 0..5 do
+            let bad = Array.copy bytes
+            match kind with
+            | 0 -> bad.[offset] <- byte 'X'
+            | 1 -> bad.[offset+8] <- 4uy
+            | 2 -> bad.[offset+9] <- 3uy
+            | 3 -> bad.[152] <- 0uy; bad.[153] <- 0uy; bad.[154] <- 0uy; bad.[155] <- 52uy
+            | 4 -> bad.[offset+10] <- 0uy
+            | _ -> if bits = 16 then
+                       bad.[offset+48] <- 0uy; bad.[offset+49] <- 1uy
+                   else bad.[offset+10] <- 34uy
+            let parsed = Icc.tryParse bad |> Option.get
+            check (sprintf "mft%d malformed CMYK inverse %d preserves forward" bits kind)
+                (Option.isSome (Icc.tryToPcs parsed) && Option.isNone (Icc.tryFromPcs4 parsed))
+        let forwardOnly = Icc.tryParse (xyzLut bits 4) |> Option.get
+        check (sprintf "mft%d missing CMYK B2A0 is not approximated" bits)
+            (Option.isSome (Icc.tryToPcs forwardOnly) && Option.isNone (Icc.tryFromPcs4 forwardOnly))
+
 let private iccTests () =
     // Deterministic ICC profiles; expected sRGB bytes come from LittleCMS 2,
     // relative colorimetric without black-point compensation.
@@ -464,6 +572,7 @@ let private iccTests () =
         check (name + " invalid ICC signature rejected") (Icc.tryParse invalid |> Option.isNone)
     xyzLutTests ()
     inverseLutTests ()
+    cmykInverseLutTests ()
 
 let runIcc () : int =
     iccTests ()
