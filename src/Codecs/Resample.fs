@@ -23,47 +23,58 @@ module Resample =
     /// weights (exact area coverage, summing to 1) starting at Offsets.[i].
     type private AxisMap = { Start: int[]; Count: int[]; Offsets: int[]; Weights: float[] }
 
-    let private axisMap (ctx: DecodeContext) (src: int) (dst: int) : AxisMap =
-        let scale = float src / float dst
+    let private axisMap (ctx: DecodeContext) (src: int) (origin: float) (extent: float) (dst: int) : AxisMap =
+        let scale = extent / float dst
         let start = Array.zeroCreate dst
         let count = Array.zeroCreate dst
         let offsets = Array.zeroCreate dst
         // Count the weights first: one array of the exact size, within the budget (an
         // axis of millions of source pixels would otherwise grow a list outside it).
-        let mutable total = 0
+        let mutable total = 0L
         for i in 0 .. dst - 1 do
-            let x0 = float i * scale
-            let x1 = min (float src) (float (i + 1) * scale)
-            let s = int (floor x0)
-            let e = min src (int (ceil x1))
+            let x0 = origin + float i * scale
+            let x1 = origin + float (i + 1) * scale
+            let s = min (src - 1) (int (floor (max 0.0 (min (float src) x0))))
+            let e = max 1 (int (ceil (max 0.0 (min (float src) x1))))
             start.[i] <- s
-            count.[i] <- e - s
-            offsets.[i] <- total
-            total <- total + (e - s)
-        let weights = ctx.Alloc<float>(int64 total, 8)
+            count.[i] <- max 1 (e - s)
+            offsets.[i] <- int total
+            total <- total + int64 count.[i]
+            if total > int64 Int32.MaxValue then invalid "resampling weights too large"
+        let weights = ctx.Alloc<float>(total, 8)
         for i in 0 .. dst - 1 do
-            let x0 = float i * scale
-            let x1 = min (float src) (float (i + 1) * scale)
+            let x0 = origin + float i * scale
+            let x1 = origin + float (i + 1) * scale
             for k in 0 .. count.[i] - 1 do
                 let j = start.[i] + k
-                let lo = max x0 (float j)
-                let hi = min x1 (float (j + 1))
+                let lo = if j = 0 then x0 else max x0 (float j)
+                let hi = if j = src - 1 then x1 else min x1 (float (j + 1))
                 weights.[offsets.[i] + k] <- (hi - lo) / (x1 - x0)
         { Start = start; Count = count; Offsets = offsets; Weights = weights }
 
-    /// Area-averaging (box filter with fractional coverage) downscale of premultiplied
-    /// 0xAARRGGBB pixels, stride = width. dstW <= srcW and dstH <= srcH; returns src
-    /// itself when the size does not change.
-    let downscale (ctx: DecodeContext) (src: uint32[]) (srcW: int) (srcH: int) (dstW: int) (dstH: int) : uint32[] =
-        if dstW = srcW && dstH = srcH then src
-        else
-        if dstW > srcW || dstH > srcH || dstW <= 0 || dstH <= 0 then invalid "downscale cannot enlarge"
-        let xm = axisMap ctx srcW dstW
-        let ym = axisMap ctx srcH dstH
+    /// Area-filter a fractional source rectangle. Out-of-image samples use the
+    /// nearest edge pixel. Input is premultiplied 0xAARRGGBB, tightly packed.
+    /// The destination may be larger than an axis of the source rectangle.
+#if FABLE_COMPILER
+    let downscaleRegion (ctx: DecodeContext) (src: uint32[]) (srcW: int) (srcH: int)
+#else
+    let downscaleRegion (ctx: DecodeContext) (src: ReadOnlyMemory<uint32>) (srcW: int) (srcH: int)
+#endif
+                        (sx: float) (sy: float) (sw: float) (sh: float) (dstW: int) (dstH: int) : uint32[] =
+        if srcW <= 0 || srcH <= 0 || int64 srcW * int64 srcH > int64 src.Length ||
+           Double.IsNaN sx || Double.IsInfinity sx || Double.IsNaN sy || Double.IsInfinity sy ||
+           Double.IsNaN sw || Double.IsInfinity sw || Double.IsNaN sh || Double.IsInfinity sh ||
+           Double.IsInfinity (sx + sw) || Double.IsInfinity (sy + sh) ||
+           sw <= 0.0 || sh <= 0.0 || dstW <= 0 || dstH <= 0 then invalid "invalid resampling dimensions"
+        let xm = axisMap ctx srcW sx sw dstW
+        let ym = axisMap ctx srcH sy sh dstH
         let dst = ctx.AllocPixels(int64 dstW * int64 dstH)
         let row = Array.zeroCreate<float> (dstW * 4)
         let acc = Array.zeroCreate<float> (dstW * 4)
         let hrow (sy: int) =
+#if !FABLE_COMPILER
+            let src = src.Span
+#endif
             let baseIx = sy * srcW
             for x in 0 .. dstW - 1 do
                 let mutable a = 0.0
@@ -103,3 +114,15 @@ module Resample =
                 let b = min a (ch 3)
                 dst.[outBase + x] <- (a <<< 24) ||| (r <<< 16) ||| (g <<< 8) ||| b
         dst
+
+    /// Area-averaging downscale of premultiplied pixels. Returns the original
+    /// array when dimensions are unchanged.
+    let downscale (ctx: DecodeContext) (src: uint32[]) (srcW: int) (srcH: int) (dstW: int) (dstH: int) : uint32[] =
+        if dstW = srcW && dstH = srcH then src
+        else
+            if dstW > srcW || dstH > srcH || dstW <= 0 || dstH <= 0 then invalid "downscale cannot enlarge"
+#if FABLE_COMPILER
+            downscaleRegion ctx src srcW srcH 0.0 0.0 (float srcW) (float srcH) dstW dstH
+#else
+            downscaleRegion ctx (ReadOnlyMemory<uint32>(src)) srcW srcH 0.0 0.0 (float srcW) (float srcH) dstW dstH
+#endif

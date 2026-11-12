@@ -64,7 +64,9 @@ let private imageInfo (data: byte[]) (c: Chunk) =
 // ---------------------------------------------------------------------------------
 // Alpha (alpha_dec.c).
 
+#if !NETSTANDARD2_0
 [<MethodImpl(MethodImplOptions.AggressiveOptimization)>]
+#endif
 let private unfilterAlpha (filter: int) (plane: byte[]) (width: int) (rows: int) =
     for y in 0 .. rows - 1 do
         let row = y * width
@@ -281,7 +283,9 @@ let probe (data: byte[]) : ImageInfo =
 // ---------------------------------------------------------------------------------
 // Animation (anim_decode.c).
 
+#if !NETSTANDARD2_0
 [<MethodImpl(MethodImplOptions.AggressiveOptimization)>]
+#endif
 let private blendRow (cur: uint32[]) (prev: uint32[]) (off: int) (n: int) =
     for i in off .. off + n - 1 do
         let s = cur.[i]

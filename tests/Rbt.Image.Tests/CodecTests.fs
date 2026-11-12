@@ -18,6 +18,25 @@ let private check (name: string) (ok: bool) =
         failures <- failures + 1
         printfn "FAIL  %s" name
 
+let runResample () =
+    let data = [| 0xDEADBEEFu; 0xFF000000u; 0xFFFFFFFFu; 0xDEADBEEFu |]
+    let pixels = ReadOnlyMemory<uint32>(data, 1, 2)
+    let region x width =
+        Resample.downscaleRegion (DecodeContext()) pixels 2 1 x 0.0 width 1.0 1 1
+    check "resample fractional area" (region 0.5 1.0 = [| 0xFF808080u |])
+    check "resample left clamp" (region -1.0 2.0 = [| 0xFF000000u |])
+    check "resample right clamp" (region 1.0 2.0 = [| 0xFFFFFFFFu |])
+    check "resample premultiplied alpha"
+        (Resample.downscaleRegion (DecodeContext()) (ReadOnlyMemory<uint32>([|0xFFFF0000u; 0u|]))
+            2 1 0.0 0.0 2.0 1.0 1 1 = [|0x80800000u|])
+    let original = [| 0xFF000000u; 0xFFFFFFFFu |]
+    check "downscale uses same kernel"
+        (Resample.downscale (DecodeContext()) original 2 1 1 1 = [|0xFF808080u|])
+    check "downscale unchanged identity"
+        (obj.ReferenceEquals(original, Resample.downscale (DecodeContext()) original 2 1 2 1))
+    printfn "resample tests: %d checks, %d failures" checks failures
+    if failures = 0 then 0 else 1
+
 let private datasets () =
     let rnd = Random(1234)
     let random n = Array.init n (fun _ -> byte (rnd.Next 256))

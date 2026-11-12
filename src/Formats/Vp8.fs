@@ -798,7 +798,9 @@ let inline private clip1 (v: int) = if v &&& ~~~0xff = 0 then v elif v < 0 then 
 let inline private iabs (v: int) = if v < 0 then -v else v
 
 /// SimpleVFilter16 (step = stride, along = 1) / SimpleHFilter16 (step = 1, along = stride).
+#if !NETSTANDARD2_0
 [<MethodImpl(MethodImplOptions.AggressiveOptimization)>]
+#endif
 let private simpleFilter16 (p: byte[]) (i: int) (step: int) (along: int) (thresh: int) =
     let thresh2 = 2 * thresh + 1
     let mutable o = i
@@ -816,7 +818,9 @@ let private simpleFilter16 (p: byte[]) (i: int) (step: int) (along: int) (thresh
         o <- o + along
 
 /// FilterLoop26 (macroblock edges) when strong = true, FilterLoop24 (inner edges) otherwise.
+#if !NETSTANDARD2_0
 [<MethodImpl(MethodImplOptions.AggressiveOptimization)>]
+#endif
 let private filterLoop (strong: bool) (p: byte[]) (i: int) (hstride: int) (vstride: int) (size: int)
                        (thresh: int) (it: int) (hevThresh: int) =
     let thresh2 = 2 * thresh + 1
@@ -865,7 +869,7 @@ let private filterLoop (strong: bool) (p: byte[]) (i: int) (hstride: int) (vstri
         o <- o + vstride
 
 
-#if !FABLE_COMPILER
+#if !FABLE_COMPILER && !NETSTANDARD2_0
 /// Vector twins of the filters across a horizontal edge (the samples of one edge are
 /// contiguous): 8 positions at a time in 16-bit lanes. Same integer arithmetic as the
 /// scalar code, so the output is identical.
@@ -999,14 +1003,14 @@ module private VFilter =
 
 /// Filters across a horizontal edge (step = stride): vector path when enabled.
 let private filterLoopV (strong: bool) (p: byte[]) (i: int) (stride: int) (size: int) (thresh: int) (it: int) (hevThresh: int) =
-#if !FABLE_COMPILER
+#if !FABLE_COMPILER && !NETSTANDARD2_0
     if VFilter.enabled && Simd.enabled () then VFilter.filterLoop strong p i stride size thresh it hevThresh
     else
 #endif
     filterLoop strong p i stride 1 size thresh it hevThresh
 
 let private simpleFilterV (p: byte[]) (i: int) (stride: int) (thresh: int) =
-#if !FABLE_COMPILER
+#if !FABLE_COMPILER && !NETSTANDARD2_0
     if VFilter.enabled && Simd.enabled () then VFilter.simpleFilter16 p i stride thresh
     else
 #endif
@@ -1014,14 +1018,14 @@ let private simpleFilterV (p: byte[]) (i: int) (stride: int) (thresh: int) =
 
 /// Filters across a vertical edge (step = 1).
 let private filterLoopH (scratch: byte[]) (strong: bool) (p: byte[]) (i: int) (stride: int) (size: int) (thresh: int) (it: int) (hevThresh: int) =
-#if !FABLE_COMPILER
+#if !FABLE_COMPILER && !NETSTANDARD2_0
     if VFilter.enabled && Simd.enabled () then VFilter.filterLoopH scratch strong p i stride size thresh it hevThresh
     else
 #endif
     filterLoop strong p i 1 stride size thresh it hevThresh
 
 let private simpleFilterH (scratch: byte[]) (p: byte[]) (i: int) (stride: int) (thresh: int) =
-#if !FABLE_COMPILER
+#if !FABLE_COMPILER && !NETSTANDARD2_0
     if VFilter.enabled && Simd.enabled () then VFilter.simpleFilterH scratch p i stride thresh
     else
 #endif
@@ -1029,7 +1033,7 @@ let private simpleFilterH (scratch: byte[]) (p: byte[]) (i: int) (stride: int) (
 
 /// Copy n (8 or 16) bytes; one vector move when the fast paths are on.
 let inline private copyBytes (src: byte[]) (si: int) (dst: byte[]) (di: int) (n: int) =
-#if !FABLE_COMPILER
+#if !FABLE_COMPILER && !NETSTANDARD2_0
     if Simd.enabled () then
         if n = 16 then System.Runtime.Intrinsics.Vector128.CopyTo(System.Runtime.Intrinsics.Vector128.Create(src, si), dst, di)
         else System.Runtime.Intrinsics.Vector64.CopyTo(System.Runtime.Intrinsics.Vector64.Create(src, si), dst, di)
@@ -1057,7 +1061,9 @@ type private Segment =
 
 let inline private clipQ (v: int) (m: int) = if v < 0 then 0 elif v > m then m else v
 
+#if !NETSTANDARD2_0
 [<MethodImpl(MethodImplOptions.AggressiveOptimization)>]
+#endif
 // GetCoeffs: returns the index after the last non-zero coefficient.
 let private getCoeffs (proba: int[]) (bandOff: int[]) (tbr: BoolDecoder) (t: int) (ctxNz: int) (dqDc: int) (dqAc: int) (n0: int) (out: int[]) (outOff: int) =
     let bands = t * 17
@@ -1109,7 +1115,9 @@ let private getCoeffs (proba: int[]) (bandOff: int[]) (tbr: BoolDecoder) (t: int
 
 /// Decode the planes of a VP8 key frame in data[start .. fin). Returns Y, U, V planes,
 /// their strides, the size and the number of complete macroblock rows.
+#if !NETSTANDARD2_0
 [<MethodImpl(MethodImplOptions.AggressiveOptimization)>]
+#endif
 let private decodePlanes (data: byte[]) (start: int) (fin: int) (ctx: DecodeContext) =
     let size = fin - start
     if size < 4 then truncated ()
@@ -1551,7 +1559,9 @@ let private decodePlanes (data: byte[]) (start: int) (fin: int) (ctx: DecodeCont
 
 /// Chroma of one output row, upsampled to full width (UPSAMPLE_FUNC): `near` is the chroma
 /// row weighted 3, `far` the one weighted 1.
+#if !NETSTANDARD2_0
 [<MethodImpl(MethodImplOptions.AggressiveOptimization)>]
+#endif
 let private upsampleChroma (plane: byte[]) (near: int) (far: int) (len: int) (out: int[]) =
     let lastPair = (len - 1) >>> 1
     let mutable tl = int plane.[far]
@@ -1572,7 +1582,9 @@ let private upsampleChroma (plane: byte[]) (near: int) (far: int) (len: int) (ou
 let inline private clip8yuv (v: int) = if v &&& ~~~16383 = 0 then v >>> 6 elif v < 0 then 0 else 255
 
 /// VP8YUVToR/G/B for a row; alpha from `alpha` (or 0xff when null).
+#if !NETSTANDARD2_0
 [<MethodImpl(MethodImplOptions.AggressiveOptimization)>]
+#endif
 let private convertRowScalar (yPlane: byte[]) (yOff: int) (u: int[]) (v: int[]) (alpha: byte[]) (aOff: int)
                              (out: uint32[]) (outOff: int) (x0: int) (len: int) =
     for x in x0 .. len - 1 do
@@ -1585,7 +1597,7 @@ let private convertRowScalar (yPlane: byte[]) (yOff: int) (u: int[]) (v: int[]) 
         let a = if isNull alpha then 0xFFu else uint32 alpha.[aOff + x]
         out.[outOff + x] <- (a <<< 24) ||| (uint32 r <<< 16) ||| (uint32 g <<< 8) ||| uint32 b
 
-#if !FABLE_COMPILER
+#if !FABLE_COMPILER && !NETSTANDARD2_0
 module private YuvSimd =
     open System
     open System.Runtime.Intrinsics
@@ -1625,7 +1637,7 @@ module private YuvSimd =
 
 let private convertRow (yPlane: byte[]) (yOff: int) (u: int[]) (v: int[]) (alpha: byte[]) (aOff: int)
                        (out: uint32[]) (outOff: int) (len: int) =
-#if !FABLE_COMPILER
+#if !FABLE_COMPILER && !NETSTANDARD2_0
     if YuvSimd.enabled && Simd.enabled () then YuvSimd.convertRow yPlane yOff u v alpha aOff out outOff len
     else
 #endif
@@ -1633,7 +1645,9 @@ let private convertRow (yPlane: byte[]) (yOff: int) (u: int[]) (v: int[]) (alpha
 
 /// Decode a VP8 key frame in data[start .. fin) to straight ARGB. `alpha` (width*height
 /// bytes, or null for opaque) supplies the alpha channel.
+#if !NETSTANDARD2_0
 [<MethodImpl(MethodImplOptions.AggressiveOptimization)>]
+#endif
 let decode (data: byte[]) (start: int) (fin: int) (alpha: byte[]) (ctx: DecodeContext) : LossyImage =
     let yPlane, uPlane, vPlane, yStride, uvStride, width, height, mbRows = decodePlanes data start fin ctx
     let rows = min height (mbRows * 16)

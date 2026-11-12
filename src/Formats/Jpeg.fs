@@ -541,7 +541,7 @@ let private idctToPlane (s: Scratch) (c: Comp) (bx: int) (by: int) (acNonZero: b
     let blk = s.Block
     if bs = 8 then
         if acNonZero then
-#if !FABLE_COMPILER
+#if !FABLE_COMPILER && !NETSTANDARD2_0
             if IdctFast.supported && Simd.enabled () then IdctFast.islow blk plane off c.Stride else
 #endif
                 Idct.islow blk s.Ws plane off c.Stride
@@ -1101,7 +1101,7 @@ let private emitRows (st: State) (emit: int -> byte[][] -> int[] -> unit) =
                 tmp.[0] <- byte inv
                 tmp.[1] <- byte ((inv * 3 + int plane.[i0 + 1] + 2) >>> 2)
                 let x0 =
-#if !FABLE_COMPILER
+#if !FABLE_COMPILER && !NETSTANDARD2_0
                     if UpsampleFast.supported && Simd.enabled () then UpsampleFast.h2v1 plane i0 cw tmp else
 #endif
                         1
@@ -1139,7 +1139,7 @@ let private emitRows (st: State) (emit: int -> byte[][] -> int[] -> unit) =
                 let mutable last = this
                 this <- next
                 let x0 =
-#if !FABLE_COMPILER
+#if !FABLE_COMPILER && !NETSTANDARD2_0
                     if UpsampleFast.supported && Simd.enabled () then UpsampleFast.h2v2 plane i0 i1 cw tmp else
 #endif
                         1
@@ -1188,7 +1188,7 @@ let private decodeState (data: byte[]) (start: int) (fin: int) (ctx: DecodeConte
 
 // ---- .NET fast paths (System.Numerics.Vector), bit-exact twins of the portable code ----------
 
-#if !FABLE_COMPILER
+#if !FABLE_COMPILER && !NETSTANDARD2_0
 module private Fast =
     open System.Numerics
 
@@ -1330,7 +1330,7 @@ let decode (data: byte[]) (ctx: DecodeContext) : RawImage =
             let r1, o1 = rows.[1], offs.[1]
             let r2, o2 = rows.[2], offs.[2]
             let start =
-#if !FABLE_COMPILER
+#if !FABLE_COMPILER && !NETSTANDARD2_0
                 if Simd.enabled () then Fast.ycbcrRow r0 o0 r1 o1 r2 o2 px o w else
 #endif
                     0

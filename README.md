@@ -1,7 +1,7 @@
 # Rbt.Image
 
-Memory-safe image decoding in F#, for .NET and (through Fable) JavaScript. No native code, no P/Invoke;
-dependencies are FSharp.Core and the BCL.
+Memory-safe image decoding in F#, for .NET and (through Fable) JavaScript. No native code, no P/Invoke.
+Targets `net10.0` and `netstandard2.0`; dependencies are FSharp.Core, the BCL, and System.Memory on netstandard2.0.
 
 Formats: PNG (with APNG), JPEG, GIF, BMP, ICO/CUR, WebP (lossy, lossless, alpha, animation).
 AVIF and anything else is reported as `UnsupportedFormat`.
@@ -45,7 +45,7 @@ CCITT, JBIG2 and JPX filter implementations live in `rbt-pdf`; shared primitives
 | `Core.fs` | `DecodeContext` (allocation budget, dimension checks), `DecodeFailure`, bounds-checked `Bytes`, `Exif`, the `Simd` switch |
 | `PixelBuffer.fs` | `PixelBuffer` (stride, offset), premultiply / unpremultiply, `compose` and `blendOverStraight` for animation frames, `fillRect`, EXIF `orient` |
 | `Color.fs` | `Unpack` (1/2/4/8/16-bit samples, scaling to 8 bits), `Color` (YCbCr, YCCK, CMYK, gray, palette expansion) |
-| `Resample.fs` | `fitSize`, area-averaging `downscale` |
+| `Resample.fs` | `fitSize`, area-averaging `downscale`, fractional `downscaleRegion` with edge clamping and premultiplied-alpha filtering |
 | `BitReader.fs` | `LsbBitReader` (DEFLATE, GIF LZW, VP8L), `MsbBitReader` (JPEG with marker handling, TIFF/PDF LZW) |
 | `Huffman.fs` | canonical Huffman tables from code lengths or JPEG counts, decodable from either bit order |
 | `ArithmeticDecoder.fs` | Context-adaptive QM/MQ arithmetic decoding shared by PDF JBIG2 and JPEG 2000 tier-1 decoding; `Decoder(data, start, endExclusive).ReadBit(contexts, index)` |
@@ -81,10 +81,12 @@ until the destination blending space is selected.
 
 ## Portability
 
-The package ships its sources under `fable/`. The public API uses `byte[]` with offset/length (no Span). The portable
-code path uses int32 arithmetic and 32-bit bit buffers; .NET-only fast paths (Span, 64-bit bit buffers,
-`System.Numerics`/`System.Runtime.Intrinsics`) live under `#if !FABLE_COMPILER`, each with a portable twin selected at
-run time by `Simd.setEnabled`.
+The package ships its sources under `fable/`. Decoding takes `byte[]` with offset/length.
+The native `downscaleRegion` API accepts a zero-copy `ReadOnlyMemory<uint32>` slice;
+Fable takes `uint32[]`. Pixels are tightly packed premultiplied ARGB.
+The portable code path uses int32 arithmetic and 32-bit bit buffers. Native SIMD paths
+retain scalar twins; netstandard2.0 selects those twins where newer runtime APIs are unavailable.
+The net10.0 fast paths remain selectable at run time with `Simd.setEnabled`.
 
 ## Gates
 
@@ -98,6 +100,7 @@ All dotnet steps take a wrapper in `HEAVY` (for example `HEAVY="~/Dev/browser/to
 | `Rbt.Image.Tests regress` | the inputs the fuzzer found, kept under `tests/regressions` |
 | `Rbt.Image.Tests bench <dir>` | decode time per megapixel against the native reference |
 | `Rbt.Image.Tests icc-test` | Embedded deterministic profiles against independent LittleCMS sRGB samples, including LUT boundaries and malformed profile rejection |
+| `Rbt.Image.Tests resample-test` | Fractional coverage, sliced source memory, edge clamping, premultiplied alpha, whole-image reduction and unchanged-size identity |
 
 The corpus and its sources are described in `tests/corpus/README.md`.
 

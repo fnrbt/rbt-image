@@ -425,7 +425,9 @@ let internal StatusEos = 1
 let internal StatusError = 2
 
 /// Decode width*height entropy-coded pixels into data. Returns (pixels decoded, status).
+#if !NETSTANDARD2_0
 [<MethodImpl(MethodImplOptions.AggressiveOptimization)>]
+#endif
 let internal decodeData (br: BitReader) (meta: Meta) (data: uint32[]) (width: int) (height: int) : struct (int * int) =
     let total = width * height
     let groups = meta.Groups
@@ -642,7 +644,9 @@ let inline private select (a: uint32) (b: uint32) (c: uint32) =
     let paMinusPb = sub3 24 + sub3 16 + sub3 8 + sub3 0
     if paMinusPb <= 0 then a else b
 
+#if !NETSTANDARD2_0
 [<MethodImpl(MethodImplOptions.AggressiveOptimization)>]
+#endif
 let private predictorInverse (t: Transform) (px: uint32[]) (rows: int) =
     let width = t.XSize
     if rows > 0 then
@@ -726,7 +730,9 @@ let private predictorInverse (t: Transform) (px: uint32[]) (rows: int) =
 let inline private colorDelta (pred: int) (color: int) = (pred * color) >>> 5
 let inline private sbyte8 (v: uint32) = let b = int (v &&& 0xFFu) in if b >= 128 then b - 256 else b
 
+#if !NETSTANDARD2_0
 [<MethodImpl(MethodImplOptions.AggressiveOptimization)>]
+#endif
 let private crossColorInverse (t: Transform) (px: uint32[]) (rows: int) =
     let width = t.XSize
     let bits = t.Bits
@@ -751,7 +757,9 @@ let private crossColorInverse (t: Transform) (px: uint32[]) (rows: int) =
                 px.[i] <- (argb &&& 0xFF00FF00u) ||| (uint32 newRed <<< 16) ||| uint32 newBlue
             x <- xEnd
 
+#if !NETSTANDARD2_0
 [<MethodImpl(MethodImplOptions.AggressiveOptimization)>]
+#endif
 let private addGreen (px: uint32[]) (count: int) =
     for i in 0 .. count - 1 do
         let argb = px.[i]
@@ -761,7 +769,9 @@ let private addGreen (px: uint32[]) (count: int) =
 
 /// Colour indexing: px holds rows of subSample(width, bits) packed indices; expands in
 /// place to rows of `width` colours (px must hold width * rows).
+#if !NETSTANDARD2_0
 [<MethodImpl(MethodImplOptions.AggressiveOptimization)>]
+#endif
 let private colorIndexInverse (t: Transform) (px: uint32[]) (rows: int) =
     let width = t.XSize
     let map = t.Data
@@ -841,7 +851,9 @@ let readHeader (data: byte[]) (start: int) (fin: int) : (int * int * bool) optio
         if v <> 0 || br.Eos then None else Some(w, h, a)
 
 /// True when every pixel is opaque.
+#if !NETSTANDARD2_0
 [<MethodImpl(MethodImplOptions.AggressiveOptimization)>]
+#endif
 let isOpaque (px: uint32[]) =
     let mutable acc = 0xFFFFFFFFu
     for i in 0 .. px.Length - 1 do
@@ -869,7 +881,9 @@ let decode (data: byte[]) (start: int) (fin: int) (ctx: DecodeContext) : Lossles
 
 /// Decode a VP8L-compressed alpha plane (ALPH method 1: a headerless level-0 stream whose
 /// green channel is the alpha). Writes width*rows bytes into output and returns rows.
+#if !NETSTANDARD2_0
 [<MethodImpl(MethodImplOptions.AggressiveOptimization)>]
+#endif
 let decodeAlpha (data: byte[]) (start: int) (fin: int) (width: int) (height: int) (ctx: DecodeContext) (output: byte[]) : int =
     let br = BitReader(data, start, fin)
     let px, rows = decodeLevel0 ctx br width height

@@ -243,7 +243,7 @@ module Idct =
     /// 1x1 output (jpeg_idct_1x1): the DC term only.
     let inline idct1Value (dc: int) : byte = rangeLimit.[((dc + 4) >>> 3) &&& 1023]
 
-#if !FABLE_COMPILER
+#if !FABLE_COMPILER && !NETSTANDARD2_0
 /// .NET fast path for `Idct.islow` (AVX2): both passes on eight lanes, with the zero-column
 /// and zero-row shortcuts as lane selects, so the result is bit-identical to the scalar
 /// code for every input (the shortcuts differ from the full formula only on overflow).
@@ -351,7 +351,7 @@ module IdctFast =
         put 7 o7
 #endif
 
-#if !FABLE_COMPILER
+#if !FABLE_COMPILER && !NETSTANDARD2_0
 /// .NET fast paths (AVX2) for the interior of libjpeg's fancy upsamplers; bit-identical to
 /// the scalar loops in Jpeg.fs. Each returns the first input column it did not process.
 module UpsampleFast =
