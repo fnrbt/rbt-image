@@ -72,7 +72,13 @@ type DecodeOptions =
       /// Apply the EXIF orientation (JPEG, WebP). When false pixels are as stored.
       ApplyOrientation: bool
       /// Output premultiplied alpha (the renderer's format). When false colour is straight.
-      Premultiply: bool }
+      Premultiply: bool
+      /// Downscaling only: average in linear light (sRGB decoded, averaged, encoded again) instead of on the
+      /// stored values. Slower; keeps small bright details from darkening. Off by default.
+      LinearLight: bool
+      /// Downscaling only: unsharp-mask the result. 0 = off (the default). 1 = the standard strength, an amount
+      /// that grows with the reduction ratio (about 0.12 per halving, at most 0.6); other values scale it.
+      Sharpen: float }
 
     static member Default =
         { Limits = DecodeLimits.Default
@@ -80,7 +86,9 @@ type DecodeOptions =
           MaxHeight = 0
           Animate = false
           ApplyOrientation = true
-          Premultiply = true }
+          Premultiply = true
+          LinearLight = false
+          Sharpen = 0.0 }
 
 /// Pixels of one frame. Each uint32 is 0xAARRGGBB, i.e. bytes B, G, R, A in memory
 /// (BGRA little-endian), premultiplied unless DecodeOptions.Premultiply is false.
@@ -106,3 +114,36 @@ type DecodedImage =
       /// True when the data was truncated or corrupt part-way and the frames hold what
       /// could be decoded (undecoded pixels are transparent black), as browsers show it.
       IsPartial: bool }
+
+/// Chroma subsampling of an encoded JPEG.
+type JpegSubsampling =
+    /// 4:2:0: chroma at half width and height (what cjpeg and browsers write by default).
+    | Yuv420
+    /// 4:4:4: chroma at full resolution.
+    | Yuv444
+
+/// Options of the JPEG encoder (baseline sequential, 8 bit, Huffman coded).
+type JpegEncodeOptions =
+    { /// 1 (smallest) to 100 (best), the IJG scale of the standard quantisation tables (libjpeg's `-quality`).
+      Quality: int
+      Subsampling: JpegSubsampling
+      /// Write one grey component (the luma of the pixels) instead of YCbCr.
+      Grayscale: bool
+      /// Compute Huffman tables for this image (smaller files, a second pass over the coefficients)
+      /// instead of the standard tables of ITU T.81 Annex K.
+      OptimizeHuffman: bool
+      /// Transparent pixels are composited over this colour (0xAARRGGBB; alpha is ignored). Default white.
+      Background: uint32
+      /// The input pixels are premultiplied (what `ImageDecoder` returns by default). False: straight alpha.
+      Premultiplied: bool
+      /// An ICC profile to embed (APP2 chunks), or null for none. No EXIF or other metadata is ever written.
+      IccProfile: byte[] }
+
+    static member Default =
+        { Quality = 85
+          Subsampling = Yuv420
+          Grayscale = false
+          OptimizeHuffman = false
+          Background = 0xFFFFFFFFu
+          Premultiplied = true
+          IccProfile = null }

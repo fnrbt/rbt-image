@@ -30,6 +30,7 @@
     <Compile Include="Formats/Bmp.fs" />
     <Compile Include="Codecs/Idct.fs" />
     <Compile Include="Formats/Jpeg.fs" />
+    <Compile Include="Formats/JpegEncode.fs" />
     <Compile Include="Formats/Vp8l.fs" />
     <Compile Include="Formats/Vp8.fs" />
     <Compile Include="Formats/WebP.fs" />
@@ -44,6 +45,8 @@
     <Compile Include="Formats/HeicPixels.fs" />
     <Compile Include="Formats/Heic.fs" />
     <Compile Include="ImageDecoder.fs" />
+    <Compile Include="ImageEncoder.fs" />
+    <Compile Include="Rendition.fs" />
   </ItemGroup>
   <!-- Fable compiles its dependencies from F# source: ship the sources under fable/
        (the Fable library convention) so a consumer that only has the package can

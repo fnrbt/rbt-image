@@ -43,6 +43,14 @@ let hashPixels (frames: Frame[]) =
             b <- (b + a) % 1000003
     sprintf "%08x%08x" a b
 
+let hashBytes (d: byte[]) =
+    let mutable a = 1
+    let mutable b = 0
+    for x in d do
+        a <- (a + int x) % 1000003
+        b <- (b + a) % 1000003
+    sprintf "%08x%08x" a b
+
 let errorKind (e: DecodeError) =
     match e with
     | UnsupportedFormat _ -> "UnsupportedFormat"
@@ -53,6 +61,22 @@ let errorKind (e: DecodeError) =
     | InternalError m -> "InternalError:" + m
 
 let options = { DecodeOptions.Default with Animate = true; ApplyOrientation = false; Premultiply = false }
+
+/// The JPEG encoder and the opt-in resampling must give the same bytes on .NET and in JavaScript.
+let encoderLines (path: string) (data: byte[]) (img: DecodedImage) =
+    let b = img.Frames.[0].Bitmap
+    if b.Width * b.Height <= 262144 then
+        for (name, o) in [ "420", JpegEncodeOptions.Default
+                           "444opt", { JpegEncodeOptions.Default with Subsampling = Yuv444; OptimizeHuffman = true; Quality = 60 }
+                           "gray", { JpegEncodeOptions.Default with Grayscale = true; Quality = 95 } ] do
+            match ImageEncoder.EncodeJpeg(b, { o with Premultiplied = false }) with
+            | Ok bytes -> printfn "%s encode %s %d %s" path name bytes.Length (hashBytes bytes)
+            | Error e -> printfn "%s encode %s error" path name
+    if b.Width > 8 && b.Height > 8 then
+        let o = { options with MaxWidth = b.Width / 3 + 1; MaxHeight = b.Height / 3 + 1; LinearLight = true; Sharpen = 1.0 }
+        match ImageDecoder.Decode(data, o) with
+        | Ok small -> printfn "%s linear+sharpen %d %d %s" path small.Frames.[0].Bitmap.Width small.Frames.[0].Bitmap.Height (hashPixels small.Frames)
+        | Error e -> printfn "%s linear+sharpen error" path
 
 let run (listFile: string) =
     let mutable total = 0.0
@@ -68,6 +92,7 @@ let run (listFile: string) =
             | Ok img ->
                 let b = img.Frames.[0].Bitmap
                 printfn "%s %A ok %d %d %d %b %s" path fmt b.Width b.Height img.Frames.Length img.IsPartial (hashPixels img.Frames)
+                encoderLines path data img
             | Error e ->
                 printfn "%s %A error %s" path fmt (errorKind e)
             // HEIC has no pixel decoder yet: its probe (container and parameter sets) is what is compared.

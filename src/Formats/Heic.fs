@@ -434,6 +434,43 @@ let mutable maxThreads : int =
     max 1 (min 8 System.Environment.ProcessorCount)
 #endif
 
+/// Run `work ctx i` for i in 0 .. count-1 on up to `threads` threads (.NET only; Fable and threads = 1 run in order on
+/// the calling thread). Each worker accounts its allocations in its own context (same options, an equal share of the
+/// remaining budget); the first failure is raised after all workers have stopped.
+let private runParallel (ctx: DecodeContext) (count: int) (threads: int) (work: DecodeContext -> int -> unit) =
+#if FABLE_COMPILER
+    for i in 0 .. count - 1 do
+        work ctx i
+#else
+    if threads <= 1 || count <= 1 then
+        for i in 0 .. count - 1 do
+            work ctx i
+    else
+        let threads = min threads count
+        let remaining = max 0L (ctx.Limits.MaxAllocationBytes - ctx.Allocated)
+        let opts = { ctx.Options with Limits = { ctx.Limits with MaxAllocationBytes = remaining / int64 threads } }
+        let gate = obj ()
+        let mutable failure : exn = null
+        let next = ref 0
+        let worker () =
+            let tctx = DecodeContext(opts)
+            let mutable go = true
+            while go do
+                let i = System.Threading.Interlocked.Increment(next) - 1
+                if i >= count || not (isNull (System.Threading.Volatile.Read(&failure))) then go <- false
+                else
+                    try
+                        work tctx i
+                        tctx.Release(tctx.Allocated)
+                    with ex ->
+                        lock gate (fun () -> if isNull failure then failure <- ex)
+                        go <- false
+        let tasks = Array.init (threads - 1) (fun _ -> System.Threading.Tasks.Task.Run(worker))
+        worker ()
+        System.Threading.Tasks.Task.WaitAll(tasks)
+        if not (isNull failure) then raise failure
+#endif
+
 /// Decode the primary item (a coded image or a grid) to native planes, before transformations.
 let decodePlanes (ctx: DecodeContext) (data: byte[]) (a: HeicInfo) : Planes =
     match a.Kind with
@@ -494,37 +531,7 @@ let decodePlanes (ctx: DecodeContext) (data: byte[]) (a: HeicInfo) : Planes =
         // with subsampling), or the order of writing would matter.
         let aligned = tileW % sw = 0 && tileH % sh = 0
         let threads = if aligned then min maxThreads tileArr.Length else 1
-#if FABLE_COMPILER
-        for i in 0 .. tileArr.Length - 1 do
-            place ctx i
-#else
-        if threads <= 1 then
-            for i in 0 .. tileArr.Length - 1 do
-                place ctx i
-        else
-            // Each worker accounts its allocations in its own context: same options, an equal share of the remaining budget.
-            let remaining = max 0L (ctx.Limits.MaxAllocationBytes - ctx.Allocated)
-            let opts = { ctx.Options with Limits = { ctx.Limits with MaxAllocationBytes = remaining / int64 threads } }
-            let mutable failure : exn = null
-            let next = ref 0
-            let worker () =
-                let tctx = DecodeContext(opts)
-                let mutable go = true
-                while go do
-                    let i = System.Threading.Interlocked.Increment(next) - 1
-                    if i >= tileArr.Length || not (isNull (System.Threading.Volatile.Read(&failure))) then go <- false
-                    else
-                        try
-                            place tctx i
-                            tctx.Release(tctx.Allocated)
-                        with ex ->
-                            lock gate (fun () -> if isNull failure then failure <- ex)
-                            go <- false
-            let tasks = Array.init (threads - 1) (fun _ -> System.Threading.Tasks.Task.Run(worker))
-            worker ()
-            System.Threading.Tasks.Task.WaitAll(tasks)
-            if not (isNull failure) then raise failure
-#endif
+        runParallel ctx tileArr.Length threads place
         { canvas with Coverage = coverage; Partial = anyPartial }
     | OtherKind t -> unsupported (sprintf "heic: primary item of type '%s'" t)
 
@@ -582,3 +589,157 @@ let decode (data: byte[]) (ctx: DecodeContext) : RawImage =
       Orientation = 1
       Partial = p.Partial
       HasAlpha = not (isNull p.Alpha) || p.Partial }
+
+/// Switch for the tile-wise downscale of `decodeFitted` (false: always assemble the whole picture first, as
+/// before). The pixels are the same up to one level of rounding.
+let mutable tileWise : bool = true
+
+/// Decode a grid of tiles straight to the bounded size DecodeOptions.MaxWidth/MaxHeight ask for, tile by tile: each
+/// tile is converted to RGB and area-averaged into the output (Resample.StreamingDownscaler: the weights of the whole
+/// canvas, so the seams between tiles are those of downscaling the assembled picture), and the canvas, in planes or
+/// in RGB, never exists. Orientation (irot, imir) is applied to the small result. Returns None when the usual path
+/// has to be taken: not a grid, an alpha item, no downscale needed, or geometry whose chroma phase the tile-wise
+/// conversion could not reproduce exactly (a clean aperture at an odd offset, a rotation of an odd-sized or 4:2:2
+/// picture, a second crop).
+let decodeFitted (data: byte[]) (ctx: DecodeContext) : RawImage option =
+    let o = ctx.Options
+    if not tileWise || (o.MaxWidth <= 0 && o.MaxHeight <= 0) then None
+    else
+    let a = analyze data
+    match a.Kind, a.AlphaItem, a.Sps with
+    | TiledGrid(grid, tiles), None, Some sps ->
+        let cropOpt, rest =
+            match a.Transforms with
+            | Crop(x, y, w, h) :: r -> Some(x, y, w, h), r
+            | r -> None, r
+        let single = rest |> List.forall (fun t -> match t with Crop _ -> false | _ -> true)
+        let orientation = if o.ApplyOrientation then orientationOf rest else 1
+        let w = grid.OutputWidth
+        let hh = grid.OutputHeight
+        let cx, cy, cw, ch = defaultArg cropOpt (0, 0, w, hh)
+        let chroma = if sps.ChromaArrayType = 0 then 0 else sps.ChromaFormatIdc
+        let sw = subW chroma
+        let sh = subH chroma
+        let tileW = sps.CroppedWidth
+        let tileH = sps.CroppedHeight
+        let exact =
+            single
+            && tileW % sw = 0 && tileH % sh = 0
+            && cx % sw = 0 && cy % sh = 0
+            && (orientation = 1 || (cw % sw = 0 && ch % sh = 0 && chroma <> 2))
+        let swap = orientation >= 5
+        let dispW, dispH = if swap then ch, cw else cw, ch
+        let outW, outH = Resample.fitSize dispW dispH o.MaxWidth o.MaxHeight
+        if not exact || (outW = dispW && outH = dispH) then None
+        else
+        ctx.CheckDimensions(a.CodedWidth, a.CodedHeight)
+        ctx.CheckDimensions(w, hh)
+        let tw, th = if swap then outH, outW else outW, outH
+        let ds = Resample.StreamingDownscaler(ctx, w, hh, float cx, float cy, float cw, float ch, tw, th, o.LinearLight)
+        let spec = colourOf a
+        let tileArr = List.toArray tiles
+        let mutable anyPartial = false
+        let colLo = cx / tileW
+        let colHi = (cx + cw - 1) / tileW
+        let cols = colHi - colLo + 1
+        // The rows of tiles that meet the picture area, and the converted tiles of each (RGB, one array per tile).
+        let rows = [| for row in 0 .. grid.Rows - 1 do if row * tileH < cy + ch && (row + 1) * tileH > cy then yield row |]
+        let argb : uint32[][][] = Array.init rows.Length (fun _ -> Array.zeroCreate cols)
+        let partial : bool[][] = Array.init rows.Length (fun _ -> Array.zeroCreate cols)
+        let work (tctx: DecodeContext) (r: int) (i: int) =
+            let tp = decodeItem tctx data a.File tileArr.[rows.[r] * grid.Columns + colLo + i]
+            if tp.ChromaFormat <> chroma || tp.BitDepthY <> sps.BitDepthLuma || tp.BitDepthC <> sps.BitDepthChroma then
+                invalid "heic: the tiles of a grid differ in format"
+            argb.[r].[i] <- toArgb tctx tp spec
+            partial.[r].[i] <- tp.Partial
+            // The planes are no longer referenced.
+            tctx.Release((int64 tp.Y.Length + int64 tp.Cb.Length + int64 tp.Cr.Length) * 2L
+                         + (if isNull tp.Coverage then 0L else int64 tp.Coverage.Length))
+        // Add the tiles of row r (in column order, whatever thread decoded them) to the output.
+        let consume (r: int) (release: bool) =
+            let y0 = rows.[r] * tileH
+            for i in 0 .. cols - 1 do
+                let x0 = (colLo + i) * tileW
+                ds.AddRect(argb.[r].[i], tileW, x0, y0, min tileW (w - x0), min tileH (hh - y0))
+                if partial.[r].[i] then anyPartial <- true
+                if release then ctx.Release(int64 argb.[r].[i].Length * 4L)
+                argb.[r].[i] <- null
+            ds.RowsDone(min hh (y0 + tileH))
+        let threads = min maxThreads (cols * rows.Length)
+#if FABLE_COMPILER
+        for r in 0 .. rows.Length - 1 do
+            for i in 0 .. cols - 1 do
+                work ctx r i
+            consume r true
+#else
+        if threads <= 1 then
+            for r in 0 .. rows.Length - 1 do
+                for i in 0 .. cols - 1 do
+                    work ctx r i
+                consume r true
+        else
+            // Workers decode and convert tiles in row-major order, at most two rows ahead of the one being added;
+            // the calling thread adds finished rows while they go on (the sums keep the same order).
+            let remainingBudget = max 0L (ctx.Limits.MaxAllocationBytes - ctx.Allocated)
+            let opts = { ctx.Options with Limits = { ctx.Limits with MaxAllocationBytes = remainingBudget / int64 (threads + 1) } }
+            let gate = obj ()
+            let mutable failure : exn = null
+            let pending = Array.create rows.Length cols
+            let mutable consumed = 0
+            let next = ref 0
+            let total = rows.Length * cols
+            let worker () =
+                let tctx = DecodeContext(opts)
+                let mutable go = true
+                while go do
+                    let idx = System.Threading.Interlocked.Increment(next) - 1
+                    if idx >= total then go <- false
+                    else
+                        let r = idx / cols
+                        try
+                            lock gate (fun () ->
+                                while r > consumed + 2 && isNull failure do
+                                    System.Threading.Monitor.Wait gate |> ignore)
+                            if isNull (System.Threading.Volatile.Read(&failure)) then
+                                work tctx r (idx % cols)
+                                tctx.Release(tctx.Allocated)
+                            lock gate (fun () ->
+                                pending.[r] <- pending.[r] - 1
+                                System.Threading.Monitor.PulseAll gate)
+                        with ex ->
+                            lock gate (fun () ->
+                                if isNull failure then failure <- ex
+                                System.Threading.Monitor.PulseAll gate)
+                            go <- false
+            let tasks = Array.init threads (fun _ -> System.Threading.Tasks.Task.Run(worker))
+            try
+                try
+                    for r in 0 .. rows.Length - 1 do
+                        lock gate (fun () ->
+                            while pending.[r] > 0 && isNull failure do
+                                System.Threading.Monitor.Wait gate |> ignore)
+                        if not (isNull (System.Threading.Volatile.Read(&failure))) then raise failure
+                        consume r false
+                        lock gate (fun () ->
+                            consumed <- consumed + 1
+                            System.Threading.Monitor.PulseAll gate)
+                with ex ->
+                    lock gate (fun () ->
+                        if isNull failure then failure <- ex
+                        System.Threading.Monitor.PulseAll gate)
+                    reraise ()
+            finally
+                System.Threading.Tasks.Task.WaitAll(tasks)
+#endif
+        let pixels = ds.Finish()
+        if o.Sharpen > 0.0 then
+            let ratio = float (max dispW dispH) / float (max outW outH)
+            Resample.sharpen pixels tw th (Resample.sharpenAmount o.Sharpen ratio)
+        let oriented, ow, oh = PixelBuffer.orient ctx orientation pixels tw th
+        Some { Width = ow; Height = oh
+               Frames = [ { Pixels = oriented; DelayMs = 0 } ]
+               LoopCount = 1
+               Orientation = 1
+               Partial = anyPartial
+               HasAlpha = anyPartial }
+    | _ -> None

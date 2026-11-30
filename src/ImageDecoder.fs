@@ -75,7 +75,9 @@ type ImageDecoder =
                 | ImageFormat.Bmp -> Bmp.probe data, Bmp.decode data ctx
                 | ImageFormat.Ico | ImageFormat.Cur -> Ico.probe data, Ico.decode data ctx
                 | ImageFormat.WebP -> WebP.probe data, WebP.decode data ctx
-                | ImageFormat.Heic -> Heic.probe data, Heic.decode data ctx
+                | ImageFormat.Heic ->
+                    // A grid bound to a smaller size is decoded and downscaled tile by tile.
+                    Heic.probe data, (match Heic.decodeFitted data ctx with Some r -> r | None -> Heic.decode data ctx)
                 | f -> fail (UnsupportedFormat f)
             if List.isEmpty raw.Frames then fail Truncated
             let orientation = if options.ApplyOrientation then raw.Orientation else 1
@@ -95,7 +97,11 @@ type ImageDecoder =
                     let resize = scaledW <> raw.Width || scaledH <> raw.Height
                     let premul = raw.HasAlpha && (options.Premultiply || resize)
                     if premul then PixelBuffer.premultiply px
-                    let scaled = Resample.downscale ctx px raw.Width raw.Height scaledW scaledH
+                    let scaled = Resample.downscaleWith options.LinearLight ctx px raw.Width raw.Height scaledW scaledH
+                    if resize && options.Sharpen > 0.0 then
+                        // The ratio against the file's own size (a JPEG decoded with DCT scaling counts too).
+                        let ratio = float (max info.Width info.Height) / float (max outW outH)
+                        Resample.sharpen scaled scaledW scaledH (Resample.sharpenAmount options.Sharpen ratio)
                     let oriented, w, h = PixelBuffer.orient ctx orientation scaled scaledW scaledH
                     if premul && not options.Premultiply then PixelBuffer.unpremultiply oriented
                     { Bitmap = { Width = w; Height = h; Pixels = oriented }; DelayMs = f.DelayMs })

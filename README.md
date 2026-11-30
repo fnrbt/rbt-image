@@ -1,6 +1,6 @@
 # Rbt.Image
 
-Memory-safe image decoding in F#, for .NET and (through Fable) JavaScript. No native code, no P/Invoke.
+Memory-safe image decoding in F# (and a JPEG encoder for renditions), for .NET and (through Fable) JavaScript. No native code, no P/Invoke.
 Targets `net10.0` and `netstandard2.0`; dependencies are FSharp.Core, the BCL, and System.Memory on netstandard2.0.
 
 Formats: PNG (with APNG), JPEG, GIF, BMP, ICO/CUR, WebP (lossy, lossless, alpha, animation), HEIC (iPhone photos:
@@ -29,6 +29,14 @@ match ImageDecoder.Decode(bytes, options) with
 - **Output:** BGRA premultiplied (`Premultiply = false` for straight alpha), the format of `Rbt.Renderer`'s framebuffer.
 - **Downscale on decode:** `MaxWidth`/`MaxHeight` bound the displayed size (aspect kept, never enlarged).
   JPEG scales in the DCT (1/2, 1/4, 1/8) first; an area-averaging resampler finishes.
+- **Opt-in resampling quality** (defaults are unchanged): `LinearLight = true` averages in linear light instead of on the
+  stored values; `Sharpen = 1.0` unsharp-masks after a reduction, with an amount that grows with the reduction ratio
+  (0.12 per halving, at most 0.6; other values scale it).
+- **HEIC grids are downscaled tile by tile** when `MaxWidth`/`MaxHeight` ask for a smaller picture: each tile is converted and
+  area-averaged into the output as it is decoded, so a 12 MP iPhone photo never allocates its full-size planes or RGBA canvas.
+  The result equals downscaling the assembled picture (within one level in a few pixels, from the order of the float sums);
+  geometry whose chroma phase the tile-wise path could not reproduce exactly (see `docs/heic-notes.md`) takes the whole-picture path.
+  `Rbt.Image.Formats.Heic.tileWise <- false` turns it off.
 - **EXIF orientation** is applied (JPEG, WebP) unless `ApplyOrientation = false`; `ImageInfo.Width/Height` are display sizes.
   HEIC: the `irot`/`imir` properties (mandatory display transformations of HEIF) are applied under the same switch, the clean
   aperture (`clap`) always; the EXIF item of a HEIC file is never applied on top. A grid of tiles is decoded on up to 8 threads
@@ -38,6 +46,32 @@ match ImageDecoder.Decode(bytes, options) with
   is no fixed size cap.
 - **Errors:** a `DecodeError`, never an exception. Truncated or damaged data that still yields pixels returns the image
   with `IsPartial = true` (a truncated progressive JPEG shows its first scans, an interlaced PNG its first passes).
+
+## Encode: JPEG and renditions
+
+```fsharp
+// A bitmap (what Decode returns, premultiplied) to a baseline JPEG. No EXIF or other metadata is written.
+let jpeg =
+    ImageEncoder.EncodeJpeg(bitmap, { JpegEncodeOptions.Default with Quality = 85 })   // Result<byte[], DecodeError>
+
+// The whole job for thumbnails and previews: any supported format in, upright JPEG out.
+match Rendition.make bytes { RenditionOptions.Default with MaxDimension = 256; Quality = 80 } with
+| Ok r -> r.Bytes, r.Width, r.Height, r.Format       // Format = Jpeg, SourceFormat = what it came from
+| Error e -> ()
+```
+
+- `JpegEncodeOptions`: `Quality` 1..100 (IJG scaling of the Annex K tables), `Subsampling` (`Yuv420` default, `Yuv444`),
+  `Grayscale`, `OptimizeHuffman` (per-image tables), `Background` (transparent pixels are composited over it, white by default),
+  `Premultiplied` (input is premultiplied, the decoder's default), `IccProfile` (embedded as chunked APP2; JFIF is the only other marker).
+- The encoder follows libjpeg-turbo's defaults step by step (colour conversion, h2v2 downsampling, edge replication, dummy blocks,
+  accurate integer DCT, quantisation, Huffman coding), so its output is **byte for byte what `cjpeg` writes** for the same pixels,
+  with and without `-optimize` (`tools/encoder.sh` checks this on the whole corpus). It is deterministic and identical in
+  Fable (checked by `tools/fable-gate.sh`). It is not SIMD: about 20 to 30 ms per megapixel at 4:2:0 on .NET (libjpeg-turbo with SIMD: 2 to 4).
+- `Rendition.make` decodes with downscale-on-decode (a JPEG in the DCT, a HEIC grid tile by tile), applies orientation, and
+  encodes. `RenditionOptions`: `MaxDimension` (0 = keep the size), `Quality`, `Subsampling`, `OptimizeHuffman` (on by default),
+  `Background`, `KeepIccProfile` (on: the source's ICC profile from JPEG, PNG, WebP or HEIC is carried over so wide-gamut
+  pictures keep their colours; pixels are never converted), `LinearLight`, `Sharpen`, `Limits`. Only the first frame of an
+  animation is used. `Rendition.iccProfile bytes` reads the profile of a file.
 
 ## Building blocks (`Rbt.Image.Codecs`)
 
@@ -49,7 +83,7 @@ CCITT, JBIG2 and JPX filter implementations live in `rbt-pdf`; shared primitives
 | `Core.fs` | `DecodeContext` (allocation budget, dimension checks), `DecodeFailure`, bounds-checked `Bytes`, `Exif`, the `Simd` switch |
 | `PixelBuffer.fs` | `PixelBuffer` (stride, offset), premultiply / unpremultiply, `compose` and `blendOverStraight` for animation frames, `fillRect`, EXIF `orient` |
 | `Color.fs` | `Unpack` (1/2/4/8/16-bit samples, scaling to 8 bits), `Color` (YCbCr, YCCK, CMYK, gray, palette expansion) |
-| `Resample.fs` | `fitSize`, area-averaging `downscale`, fractional `downscaleRegion` with edge clamping and premultiplied-alpha filtering |
+| `Resample.fs` | `fitSize`, area-averaging `downscale`, fractional `downscaleRegion` with edge clamping and premultiplied-alpha filtering; the `...With linear` variants (linear light), `sharpen` (unsharp mask), `StreamingDownscaler` (the same weights fed rectangle by rectangle, for tile-wise downscaling) |
 | `BitReader.fs` | `LsbBitReader` (DEFLATE, GIF LZW, VP8L), `MsbBitReader` (JPEG with marker handling, TIFF/PDF LZW) |
 | `Huffman.fs` | canonical Huffman tables from code lengths or JPEG counts, decodable from either bit order |
 | `ArithmeticDecoder.fs` | Context-adaptive QM/MQ arithmetic decoding shared by PDF JBIG2 and JPEG 2000 tier-1 decoding; `Decoder(data, start, endExclusive).ReadBit(contexts, index)` |
@@ -67,6 +101,8 @@ CCITT, JBIG2 and JPX filter implementations live in `rbt-pdf`; shared primitives
 | `Formats/Heif.fs` | ISOBMFF/HEIF boxes: ftyp, meta (hdlr, pitm, iinf, iloc v0-2 with idat, iref, iprp/ipco/ipma) and the ispe, hvcC, irot, imir, clap, colr, pixi, auxC properties; item data as ranges; `grid` descriptors |
 | `Formats/HeicPixels.fs` | native planes of a HEIC image, crop / rotate / mirror on planes, YCbCr to 8-bit RGB the way libheif does it (float32 and fixed-point paths, matrix and range from `colr nclx` or the VUI) |
 | `Formats/Heic.fs` | primary item resolution (single, grid, iden), transforms, display size and EXIF-style orientation, alpha auxiliary item, grid assembly (tiles on worker threads), `decode` and `probe` |
+| `Formats/JpegEncode.fs` | the JPEG encoder: quantisation tables by quality, exact integer forward DCT (`fdct`, jfdctint.c), Annex K and optimal Huffman tables, JFIF and ICC markers, `encode` |
+| `ImageEncoder.fs`, `Rendition.fs` | public API: `ImageEncoder.EncodeJpeg`, `Rendition.make`, `Rendition.iccProfile` |
 | `Formats/Jpeg.fs` | JPEG files, raw DCT streams (`decodeStream`, PDF DCTDecode), and metadata-only `inspect` with stored dimensions, components, EXIF/ICC presence and Adobe/default colour transforms |
 
 The arithmetic decoder is an F# port of
@@ -123,9 +159,10 @@ All dotnet steps take a wrapper in `HEAVY` (for example `HEAVY="~/Dev/browser/to
 | Script | What it checks |
 |---|---|
 | `tools/conformance.sh` | every file of `tests/corpus` against the reference decoders (stb_image 2.30, libwebp 1.5.0, built from `tools/ref`); lossless pixel-exact, JPEG within 1, HEIC identical to libheif; fast and portable paths |
-| `tools/fable-gate.sh` | the library compiled by Fable, a corpus subset decoded under Node, identical to .NET |
+| `tools/fable-gate.sh` | the library compiled by Fable, a corpus subset decoded under Node, identical to .NET; also JPEG encodes (three variants) and linear-light + sharpen reductions, hashed, identical |
 | `tools/ref/build-heic.sh` | libheif 1.20.2 + libde265 1.0.16 (HEVC decoder) + x265 4.1 from pinned sources, the HEIC reference and corpus generator (`tests/.cache/ref/heic`); built by `conformance.sh` when the corpus has HEIC files; never shipped |
-| `tools/fuzz.sh <n>` | mutation fuzzing per format: no crash, no hang, allocation within the budget |
+| `tools/encoder.sh` | the encoder on every decodable corpus image in six variants: decoded by this library and stb_image, PSNR, byte for byte equal to libjpeg-turbo (Pillow), silent in ffmpeg |
+| `tools/fuzz.sh <n>` | mutation fuzzing per format, and `rendition` (Rendition.make on every format; its output must decode again): no crash, no hang, allocation within the budget |
 | `Rbt.Image.Tests regress` | the inputs the fuzzer found, kept under `tests/regressions` |
 | `Rbt.Image.Tests bench <dir>` | decode time per megapixel against the native reference |
 | `Rbt.Image.Tests icc-test` | Embedded deterministic profiles against independent LittleCMS sRGB samples, including LUT boundaries and malformed profile rejection |
@@ -134,6 +171,9 @@ All dotnet steps take a wrapper in `HEAVY` (for example `HEAVY="~/Dev/browser/to
 | `Rbt.Image.Tests heic-profile <file>...` | single-thread time split: slice data (parsing, transform, prediction), deblocking, SAO, colour conversion |
 | `Rbt.Image.Tests heic-info <file>` | dump a HEIC file: container, grid, transforms, VPS/SPS/PPS and slice headers (`--summary`: one line of HEVC features per file) |
 | `Rbt.Image.Tests heic-test` | HEIC container, NAL, bit reader and parameter set unit tests; damaged-file sweep; Probe against libheif for every corpus HEIC; truncation, orientation, alpha, limits, thread independence |
+| `Rbt.Image.Tests render-test` | encoder, alpha compositing, ICC chunks, resampling options, streaming downscaler, tile-wise HEIC downscale against whole-picture downscale, `Rendition.make` on every format |
+| `Rbt.Image.Tests heic-fit <file>...` | tile-wise downscale against downscaling the assembled picture: pixels that differ and by how much |
+| `Rbt.Image.Tests encode-bench`, `rendition`, `down` | encode ms/MP; `Rendition.make` and bounded decodes with time and allocation (`--no-tiles` for the old path) |
 | `Rbt.Image.Tests resample-test` | Fractional coverage, sliced source memory, edge clamping, premultiplied alpha, whole-image reduction and unchanged-size identity |
 
 The corpus and its sources are described in `tests/corpus/README.md`.

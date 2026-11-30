@@ -25,6 +25,9 @@ let private usage () =
     eprintfn "  heic-test                                   HEIC container and parameter set tests; Probe against libheif"
     eprintfn "  heic-planes [--filter s | <file>]           decode HEIC files to native planes and compare bit for bit with libheif's HEVC decoder"
     eprintfn "  heic-rgb <file>                             decode one HEIC with the library, compare with libheif's RGBA, time it"
+    eprintfn "  render-test                                 JPEG encoder, rendition, resampling options and tile-wise HEIC downscale tests"
+    eprintfn "  encoder-corpus <dir> [--filter s]           encode the corpus in several variants (see tools/encoder.sh)"
+    eprintfn "  down <file> <maxDim> [runs] [--no-tiles]    time and allocation of a decode bounded to maxDim"
     eprintfn "  resample-test                               focused area-filter tests"
     2
 
@@ -34,6 +37,7 @@ let main argv =
     let flag f = List.contains f args
     let value name = args |> List.tryFindIndex ((=) name) |> Option.map (fun i -> args.[i + 1])
     if flag "--scalar" then Simd.setEnabled false
+    if flag "--no-tiles" then Formats.Heic.tileWise <- false
     (match value "--threads" with
      | Some n -> Formats.Heic.maxThreads <- int n
      | None -> ())
@@ -54,6 +58,16 @@ let main argv =
             for f in files do printfn "%s" (Heic.summary f)
             0
         else files |> List.map Heic.info |> List.fold max 0
+    | "down" :: file :: size :: rest -> Render.down file (int size) (match rest with r :: _ when not (r.StartsWith "--") -> int r | _ -> 5)
+    | "encode" :: i :: o :: rest -> Render.encode i o rest
+    | "heic-fit" :: files -> Render.heicFit files
+    | "encoder-corpus" :: outDir :: _ -> Render.encoderCorpus (repoRoot ()) outDir (value "--filter")
+    | "render-test" :: _ -> Render.renderTest (repoRoot ())
+    | "encode-bench" :: files -> Render.encodeBench files
+    | "rendition" :: file :: size :: rest ->
+        let nums = rest |> List.filter (fun a -> not (a.StartsWith "--") && fst (Int32.TryParse a))
+        let outFile = rest |> List.tryFind (fun a -> a.EndsWith ".jpg")
+        Render.renditionRun file (int size) (match nums with n :: _ -> int n | [] -> 5) outFile
     | "heic-test" :: _ -> Heic.test (repoRoot ())
     | "heic-profile" :: files -> files |> List.filter (fun a -> not (a.StartsWith "--")) |> List.map Heic.profile |> List.fold max 0
     | "heic-rgb" :: file :: _ -> Heic.rgbTest (repoRoot ()) file

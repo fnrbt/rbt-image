@@ -310,6 +310,10 @@ if __name__ == '__main__':
     rewrite('gen-420-8bit-130x66.heic', 'gen-irot270-imir1.heic', [irot(3), imir(1)])
     rewrite('gen-420-8bit-130x66.heic', 'gen-imir0.heic', [imir(0)])
     rewrite('gen-420-8bit-130x66.heic', 'gen-clap-irot180.heic', [clap(100, 50, -6, 4), irot(2)])
+    # the grid with the container transformations (tile-wise downscale on decode has to turn and crop them)
+    rewrite('gen-grid-3x2-180x90.heic', 'gen-grid-irot90.heic', [irot(1)])
+    rewrite('gen-grid-3x2-180x90.heic', 'gen-grid-irot270-imir1.heic', [irot(3), imir(1)])
+    rewrite('gen-grid-3x2-180x90.heic', 'gen-grid-clap-irot1.heic', [clap(160, 80, -4, 1), irot(1)])
     # an Exif item (orientation 1) for the primary item, next to no thumbnail
     d = open(os.path.join(out, 'gen-420-8bit-130x66.heic'), 'rb').read()
     open(os.path.join(out, 'gen-420-8bit-exif.heic'), 'wb').write(add_exif(d))

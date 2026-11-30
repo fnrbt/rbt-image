@@ -175,3 +175,22 @@ for them. 4:2:2 intra needs the chroma mode mapping and two chroma TBs per luma 
   corpus files (`gen-*`) to pixels under Node and compares with .NET, and runs the HEIC probe of every corpus file.
 * `refheic bench <file> <n>` (median libheif decode time) was added for `Rbt.Image.Tests bench`; rebuilding `refheic` alone:
   `g++ -O2 -o tests/.cache/ref/heic/refheic -x c++ tools/ref/refheic.c -I<prefix>/include -x none <prefix>/lib/libheif.a <prefix>/lib/libde265.a <prefix>/lib/libx265.a -lm -lpthread -ldl`.
+
+## Downscaling a grid tile by tile
+
+`Heic.decodeFitted` (used by `ImageDecoder.Decode` when `MaxWidth`/`MaxHeight` ask for a smaller picture) never builds the
+canvas. Tiles are decoded and converted to RGB on worker threads (row-major, at most two rows ahead), and the calling thread
+adds each finished row to `Resample.StreamingDownscaler`, which uses the area weights of the whole canvas, so the seams between
+tiles are those of downscaling the assembled picture. A clean aperture is the region of the canvas the weights cover; irot and
+imir are applied to the small result (they commute with the area filter). The sums are added in column order whatever thread
+decoded a tile, so the result does not depend on `maxThreads`.
+
+libheif converts after cropping and turning the planes, with chroma replicated per 2x2 block of the *transformed* plane. A tile
+converted on its own agrees with that only when the block grid is not shifted: tile, crop offset and (when turning or mirroring)
+the cropped size must be even in the subsampled directions, and 4:2:2 is not turned. Anything else (a clean aperture at an odd
+offset, which libheif upsamples first; an odd-sized 4:2:0 picture with irot; a second crop; an alpha item) takes the
+whole-picture path, as before. In the cases it handles the output equals the whole-picture one up to one level in a few pixels
+(the float sums are in another order); with `Sharpen` up to two.
+
+Known, not from this work: a 4:2:2 grid with irot or imir fails in the whole-picture path (`toArgb` indexes the rotated chroma
+plane with the unrotated format).

@@ -34,6 +34,8 @@ let private extensionsOf (format: string) =
     | "ico" -> [ ".ico"; ".cur" ]
     | "webp" -> [ ".webp" ]
     | "heic" -> [ ".heic"; ".heif"; ".hif" ]
+    // Rendition.make on every format.
+    | "rendition" -> [ ".png"; ".apng"; ".jpg"; ".jpeg"; ".gif"; ".bmp"; ".dib"; ".ico"; ".cur"; ".webp"; ".heic"; ".heif"; ".hif" ]
     | f -> failwithf "unknown format %s" f
 
 let seeds (repo: string) (format: string) (maxSize: int) =
@@ -143,6 +145,24 @@ let allocSlack = 64L * 1024L * 1024L
 type private Job = { Data: byte[]; Options: DecodeOptions }
 type private Outcome = { Result: Result<DecodedImage, DecodeError>; Ms: float; Alloc: int64 }
 
+/// Rendition.make as a decode: its JPEG must decode again at the size it reports, whole.
+let private rendition (data: byte[]) (o: DecodeOptions) : Result<DecodedImage, DecodeError> =
+    let options =
+        { RenditionOptions.Default with
+            MaxDimension = max o.MaxWidth o.MaxHeight
+            Quality = 1 + (o.MaxWidth + o.MaxHeight) % 100
+            Subsampling = (if o.Premultiply then Yuv420 else Yuv444)
+            OptimizeHuffman = o.Animate
+            Limits = o.Limits }
+    match Rendition.make data options with
+    | Error e -> Error e
+    | Ok r ->
+        match ImageDecoder.Decode r.Bytes with
+        | Ok img when not img.IsPartial && img.Frames.[0].Bitmap.Width = r.Width && img.Frames.[0].Bitmap.Height = r.Height
+                      && (options.MaxDimension = 0 || max r.Width r.Height <= options.MaxDimension) -> Ok img
+        | Ok _ -> Error(InternalError "the rendition does not decode to the size it reports")
+        | Error e -> Error(InternalError(sprintf "the rendition does not decode: %A" e))
+
 let private describe (e: DecodeError) =
     match e with
     | UnsupportedFormat _ -> "UnsupportedFormat"
@@ -205,7 +225,7 @@ let run (repo: string) (format: string) (seedValue: int) (start: int) (stop: int
             for job in jobs.GetConsumingEnumerable() do
                 let a0 = GC.GetAllocatedBytesForCurrentThread()
                 let sw = Diagnostics.Stopwatch.StartNew()
-                let r = ImageDecoder.Decode(job.Data, job.Options)
+                let r = if format = "rendition" then rendition job.Data job.Options else ImageDecoder.Decode(job.Data, job.Options)
                 let ms = sw.Elapsed.TotalMilliseconds
                 results.Add { Result = r; Ms = ms; Alloc = GC.GetAllocatedBytesForCurrentThread() - a0 }),
                256 * 1024 * 1024)
@@ -218,7 +238,7 @@ let run (repo: string) (format: string) (seedValue: int) (start: int) (stop: int
         let rng = Random(seedValue * 1_000_003 + i)
         let seed = seedFiles.[rng.Next seedFiles.Length]
         let other = seedFiles.[rng.Next seedFiles.Length]
-        let data = mutate rng format seed other
+        let data = mutate rng (if format = "rendition" && seed.Length > 3 && seed.[1] = byte 'P' then "png" else format) seed other
         let opts = randomOptions rng
         jobs.Add { Data = data; Options = opts }
         let mutable outcome = Unchecked.defaultof<Outcome>
