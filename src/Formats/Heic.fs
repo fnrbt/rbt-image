@@ -425,6 +425,15 @@ let private decodeItem (ctx: DecodeContext) (data: byte[]) (h: Heif.Heif) (itemI
     ctx.Release(max 0L (ctx.Allocated - before - retained))
     planes
 
+/// Number of threads a grid of tiles is decoded on (.NET only; 1 decodes on the calling thread). The result does not
+/// depend on it.
+let mutable maxThreads : int =
+#if FABLE_COMPILER
+    1
+#else
+    max 1 (min 8 System.Environment.ProcessorCount)
+#endif
+
 /// Decode the primary item (a coded image or a grid) to native planes, before transformations.
 let decodePlanes (ctx: DecodeContext) (data: byte[]) (a: HeicInfo) : Planes =
     match a.Kind with
@@ -433,61 +442,90 @@ let decodePlanes (ctx: DecodeContext) (data: byte[]) (a: HeicInfo) : Planes =
         let w = grid.OutputWidth
         let hh = grid.OutputHeight
         ctx.CheckDimensions(w, hh)
-        let mutable canvas : Planes option = None
-        let mutable index = 0
+        let sps = match a.Sps with Some s -> s | None -> invalid "heic: grid without an SPS"
+        let chroma = if sps.ChromaArrayType = 0 then 0 else sps.ChromaFormatIdc
+        let sw = subW chroma
+        let sh = subH chroma
+        let tileW = sps.CroppedWidth
+        let tileH = sps.CroppedHeight
+        let cwid = if chroma = 0 then 0 else (w + sw - 1) / sw
+        let chei = if chroma = 0 then 0 else (hh + sh - 1) / sh
+        let canvas =
+            { Width = w; Height = hh; ChromaFormat = chroma; BitDepthY = sps.BitDepthLuma; BitDepthC = sps.BitDepthChroma
+              Y = ctx.Alloc<uint16>(int64 w * int64 hh, 2)
+              Cb = (if chroma = 0 then [||] else ctx.Alloc<uint16>(int64 cwid * int64 chei, 2))
+              Cr = (if chroma = 0 then [||] else ctx.Alloc<uint16>(int64 cwid * int64 chei, 2))
+              ChromaWidth = cwid; ChromaHeight = chei; Alpha = null; Coverage = null; Partial = false }
+        let tileArr = List.toArray tiles
+        let gate = obj ()
+        let mutable coverage : byte[] = null
         let mutable anyPartial = false
-        for t in tiles do
-            let tp = decodeItem ctx data a.File t
-            let cv =
-                match canvas with
-                | Some c -> c
-                | None ->
-                    let sw = subW tp.ChromaFormat
-                    let sh = subH tp.ChromaFormat
-                    let cwid = if tp.ChromaFormat = 0 then 0 else (w + sw - 1) / sw
-                    let chei = if tp.ChromaFormat = 0 then 0 else (hh + sh - 1) / sh
-                    let c =
-                        { Width = w; Height = hh; ChromaFormat = tp.ChromaFormat; BitDepthY = tp.BitDepthY; BitDepthC = tp.BitDepthC
-                          Y = ctx.Alloc<uint16>(int64 w * int64 hh, 2)
-                          Cb = (if tp.ChromaFormat = 0 then [||] else ctx.Alloc<uint16>(int64 cwid * int64 chei, 2))
-                          Cr = (if tp.ChromaFormat = 0 then [||] else ctx.Alloc<uint16>(int64 cwid * int64 chei, 2))
-                          ChromaWidth = cwid; ChromaHeight = chei; Alpha = null; Coverage = null; Partial = false }
-                    canvas <- Some c
-                    c
-            if tp.ChromaFormat <> cv.ChromaFormat || tp.BitDepthY <> cv.BitDepthY || tp.BitDepthC <> cv.BitDepthC then
+        let copy (src: uint16[]) (srcW: int) (srcH: int) (dst: uint16[]) (dstW: int) (dstH: int) (dx: int) (dy: int) =
+            let cw = min srcW (dstW - dx)
+            let ch = min srcH (dstH - dy)
+            if cw > 0 && ch > 0 then
+                for y in 0 .. ch - 1 do
+                    Array.blit src (y * srcW) dst ((dy + y) * dstW + dx) cw
+        // Decode tile `index` with `tctx` and place it on the canvas (tiles cover disjoint rectangles).
+        let place (tctx: DecodeContext) (index: int) =
+            let tp = decodeItem tctx data a.File tileArr.[index]
+            if tp.ChromaFormat <> chroma || tp.BitDepthY <> canvas.BitDepthY || tp.BitDepthC <> canvas.BitDepthC then
                 invalid "heic: the tiles of a grid differ in format"
             let col = index % grid.Columns
             let row = index / grid.Columns
             let x0 = col * tp.Width
             let y0 = row * tp.Height
-            let copy (src: uint16[]) (srcW: int) (srcH: int) (dst: uint16[]) (dstW: int) (dstH: int) (dx: int) (dy: int) =
-                let cw = min srcW (dstW - dx)
-                let ch = min srcH (dstH - dy)
-                if cw > 0 && ch > 0 then
-                    for y in 0 .. ch - 1 do
-                        Array.blit src (y * srcW) dst ((dy + y) * dstW + dx) cw
-            copy tp.Y tp.Width tp.Height cv.Y cv.Width cv.Height x0 y0
-            if tp.ChromaFormat <> 0 then
-                let sw = subW tp.ChromaFormat
-                let sh = subH tp.ChromaFormat
-                copy tp.Cb tp.ChromaWidth tp.ChromaHeight cv.Cb cv.ChromaWidth cv.ChromaHeight (x0 / sw) (y0 / sh)
-                copy tp.Cr tp.ChromaWidth tp.ChromaHeight cv.Cr cv.ChromaWidth cv.ChromaHeight (x0 / sw) (y0 / sh)
+            copy tp.Y tp.Width tp.Height canvas.Y w hh x0 y0
+            if chroma <> 0 then
+                copy tp.Cb tp.ChromaWidth tp.ChromaHeight canvas.Cb cwid chei (x0 / sw) (y0 / sh)
+                copy tp.Cr tp.ChromaWidth tp.ChromaHeight canvas.Cr cwid chei (x0 / sw) (y0 / sh)
             if tp.Partial then
-                anyPartial <- true
-                if isNull cv.Coverage then
-                    let m = ctx.AllocBytes(int64 w * int64 hh)
-                    Array.fill m 0 m.Length 1uy
-                    canvas <- Some { cv with Coverage = m; Partial = true }
-                let cov = canvas.Value.Coverage
+                lock gate (fun () ->
+                    anyPartial <- true
+                    if isNull coverage then
+                        coverage <- ctx.AllocBytes(int64 w * int64 hh)
+                        Array.fill coverage 0 coverage.Length 1uy)
                 for y in 0 .. tp.Height - 1 do
                     for x in 0 .. tp.Width - 1 do
                         let gx = x0 + x
                         let gy = y0 + y
-                        if gx < w && gy < hh then cov.[gy * w + gx] <- tp.Coverage.[y * tp.Width + x]
-            index <- index + 1
-        match canvas with
-        | Some c -> { c with Partial = anyPartial }
-        | None -> invalid "heic: grid without tiles"
+                        if gx < w && gy < hh then coverage.[gy * w + gx] <- tp.Coverage.[y * tp.Width + x]
+        // The tiles are independent pictures. Chroma of neighbouring tiles must not share samples (odd tile sizes
+        // with subsampling), or the order of writing would matter.
+        let aligned = tileW % sw = 0 && tileH % sh = 0
+        let threads = if aligned then min maxThreads tileArr.Length else 1
+#if FABLE_COMPILER
+        for i in 0 .. tileArr.Length - 1 do
+            place ctx i
+#else
+        if threads <= 1 then
+            for i in 0 .. tileArr.Length - 1 do
+                place ctx i
+        else
+            // Each worker accounts its allocations in its own context (same options, the remaining budget).
+            let remaining = max 0L (ctx.Limits.MaxAllocationBytes - ctx.Allocated)
+            let opts = { ctx.Options with Limits = { ctx.Limits with MaxAllocationBytes = remaining } }
+            let mutable failure : exn = null
+            let next = ref 0
+            let worker () =
+                let tctx = DecodeContext(opts)
+                let mutable go = true
+                while go do
+                    let i = System.Threading.Interlocked.Increment(next) - 1
+                    if i >= tileArr.Length || not (isNull (System.Threading.Volatile.Read(&failure))) then go <- false
+                    else
+                        try
+                            place tctx i
+                            tctx.Release(tctx.Allocated)
+                        with ex ->
+                            lock gate (fun () -> if isNull failure then failure <- ex)
+                            go <- false
+            let tasks = Array.init (threads - 1) (fun _ -> System.Threading.Tasks.Task.Run(worker))
+            worker ()
+            System.Threading.Tasks.Task.WaitAll(tasks)
+            if not (isNull failure) then raise failure
+#endif
+        { canvas with Coverage = coverage; Partial = anyPartial }
     | OtherKind t -> unsupported (sprintf "heic: primary item of type '%s'" t)
 
 /// The matrix and range libheif converts with: the colr nclx box, else the SPS VUI, else BT.601 limited range.

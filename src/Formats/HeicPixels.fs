@@ -212,17 +212,11 @@ let toArgb (ctx: DecodeContext) (p: Planes) (spec: ColourSpec) : uint32[] =
     let bd = p.BitDepthY
     let sh8 = bd - 8
     let top = (1 <<< bd) - 1
-    let hasAlpha = not (isNull p.Alpha)
-    let cov = p.Coverage
-    let inline finish (i: int) (r: int) (g: int) (b: int) =
-        if not (isNull cov) && cov.[i] = 0uy then out.[i] <- 0u
-        else
-            let a = if hasAlpha then int p.Alpha.[i] else 255
-            out.[i] <- (uint32 a <<< 24) ||| (uint32 r <<< 16) ||| (uint32 g <<< 8) ||| uint32 b
+    let inline pack (r: int) (g: int) (b: int) = 0xFF000000u ||| (uint32 r <<< 16) ||| (uint32 g <<< 8) ||| uint32 b
     if p.ChromaFormat = 0 then
         for i in 0 .. w * h - 1 do
             let v = int p.Y.[i] >>> sh8
-            finish i v v v
+            out.[i] <- pack v v v
     elif p.BitDepthC <> bd then unsupported "heic: luma and chroma bit depths differ"
     else
         let sw = subW p.ChromaFormat
@@ -231,7 +225,7 @@ let toArgb (ctx: DecodeContext) (p: Planes) (spec: ColourSpec) : uint32[] =
         if spec.Matrix = 0 && p.ChromaFormat = 3 then
             // GBR: the planes hold G, B, R.
             for i in 0 .. w * h - 1 do
-                finish i (int p.Cr.[i] >>> sh8) (int p.Y.[i] >>> sh8) (int p.Cb.[i] >>> sh8)
+                out.[i] <- pack (int p.Cr.[i] >>> sh8) (int p.Y.[i] >>> sh8) (int p.Cb.[i] >>> sh8)
         elif p.ChromaFormat = 1 && spec.FullRange then
             // libheif's 8-bit fixed-point path (the planes are first reduced to 8 bits).
             let rCr, bCb, gCb, gCr = coefficients spec.Matrix
@@ -239,18 +233,26 @@ let toArgb (ctx: DecodeContext) (p: Planes) (spec: ColourSpec) : uint32[] =
             let cB = roundHalfAway (bCb * 256.0)
             let cGb = roundHalfAway (gCb * 256.0)
             let cGr = roundHalfAway (gCr * 256.0)
+            let py = p.Y
+            let pcb = p.Cb
+            let pcr = p.Cr
             for y in 0 .. h - 1 do
                 let yr = y * w
-                let cr0 = (y / shh) * cwid
-                for x in 0 .. w - 1 do
-                    let yy = int p.Y.[yr + x] >>> sh8
+                let cr0 = (y >>> 1) * cwid
+                let mutable x = 0
+                while x < w do
                     let ci = cr0 + (x >>> 1)
-                    let cb = (int p.Cb.[ci] >>> sh8) - 128
-                    let cr = (int p.Cr.[ci] >>> sh8) - 128
-                    let r = clampInt 0 255 ((256 * yy + cR * cr + 128) >>> 8)
-                    let g = clampInt 0 255 ((256 * yy + cGb * cb + cGr * cr + 128) >>> 8)
-                    let b = clampInt 0 255 ((256 * yy + cB * cb + 128) >>> 8)
-                    finish (yr + x) r g b
+                    let cb = (int pcb.[ci] >>> sh8) - 128
+                    let cr = (int pcr.[ci] >>> sh8) - 128
+                    let rAdd = cR * cr + 128
+                    let gAdd = cGb * cb + cGr * cr + 128
+                    let bAdd = cB * cb + 128
+                    let y0 = (int py.[yr + x] >>> sh8) <<< 8
+                    out.[yr + x] <- pack (clampInt 0 255 ((y0 + rAdd) >>> 8)) (clampInt 0 255 ((y0 + gAdd) >>> 8)) (clampInt 0 255 ((y0 + bAdd) >>> 8))
+                    if x + 1 < w then
+                        let y1 = (int py.[yr + x + 1] >>> sh8) <<< 8
+                        out.[yr + x + 1] <- pack (clampInt 0 255 ((y1 + rAdd) >>> 8)) (clampInt 0 255 ((y1 + gAdd) >>> 8)) (clampInt 0 255 ((y1 + bAdd) >>> 8))
+                    x <- x + 2
         else
             // libheif's generic path: float32 arithmetic at the native bit depth, then reduced to 8 bits.
             let rCr, bCb, gCb, gCr = coefficients spec.Matrix
@@ -281,9 +283,10 @@ let toArgb (ctx: DecodeContext) (p: Planes) (spec: ColourSpec) : uint32[] =
                 let t = toF32 (v + 0.5)
                 (if t < 0.0 then 0 else clampInt 0 top (int t)) >>> sh8
             let cShift = if sw = 2 then 1 else 0
+            let cvShift = if shh = 2 then 1 else 0
             for y in 0 .. h - 1 do
                 let yr = y * w
-                let cr0 = (y / shh) * cwid
+                let cr0 = (y >>> cvShift) * cwid
                 for x in 0 .. w - 1 do
                     let yi = int p.Y.[yr + x]
                     let ci = cr0 + (x >>> cShift)
@@ -293,5 +296,11 @@ let toArgb (ctx: DecodeContext) (p: Planes) (spec: ColourSpec) : uint32[] =
                     let r = toF32 (yv + rT.[cr])
                     let b = toF32 (yv + bT.[cb])
                     let g = toF32 (toF32 (yv + gbT.[cb]) + grT.[cr])
-                    finish (yr + x) (q r) (q g) (q b)
+                    out.[yr + x] <- pack (q r) (q g) (q b)
+    // Alpha and undecoded areas.
+    if not (isNull p.Alpha) || not (isNull p.Coverage) then
+        let cov = p.Coverage
+        for i in 0 .. w * h - 1 do
+            if not (isNull cov) && cov.[i] = 0uy then out.[i] <- 0u
+            elif not (isNull p.Alpha) then out.[i] <- (out.[i] &&& 0x00FFFFFFu) ||| (uint32 p.Alpha.[i] <<< 24)
     out

@@ -3,12 +3,29 @@
 /// whole-picture driver that runs the in-loop filters afterwards.
 module Rbt.Image.Formats.HevcSlice
 
+open System.Runtime.CompilerServices
 open Rbt.Image
 open Rbt.Image.Codecs
 open Rbt.Image.Formats.Hevc
 open Rbt.Image.Formats.HevcCabac
 open Rbt.Image.Formats.HevcDsp
 open Rbt.Image.Formats.HevcPicture
+
+/// Phase timers for profiling (ticks of System.Diagnostics.Stopwatch; only filled when Profile.Enabled).
+module Profile =
+    let mutable Enabled = false
+    let mutable Slice = 0L
+    let mutable Deblock = 0L
+    let mutable Sao = 0L
+    let mutable Parse = 0L
+    let mutable Transform = 0L
+    let mutable Predict = 0L
+    let inline now () =
+#if FABLE_COMPILER
+        0L
+#else
+        System.Diagnostics.Stopwatch.GetTimestamp()
+#endif
 
 let private levelScale = [| 40; 45; 51; 57; 64; 72 |]
 
@@ -88,6 +105,21 @@ type SliceDecoder(ctx: DecodeContext, pic: Picture) =
     let tsRotation = rangeExt.TransformSkipRotationEnabled
     let intraSmoothingDisabled = rangeExt.IntraSmoothingDisabled
 
+    // Static tables as instance fields (a static access in the hot loops costs an initialisation check).
+    let rangeTab = rangeTabLps
+    let nextMpsT = nextMps
+    let nextLpsT = nextLps
+    let renormT = renormTable
+    let scanXs = scanX
+    let scanYs = scanY
+    let scanInv = scanInverse
+    let sigMap4 = sigCtxIdxMap4x4
+    let angleT = intraPredAngle
+    let invAngleT = invAngle
+    let ctbSliceAddrA = pic.CtbSliceAddr
+    let tileIdA = lay.TileId
+    let intraModeA = pic.IntraMode
+
     // --- CABAC engine
     let mutable data : byte[] = [||]
     let mutable pos = 0
@@ -155,6 +187,7 @@ type SliceDecoder(ctx: DecodeContext, pic: Picture) =
     // ------------------------------------------------------------------------------------------
     // CABAC primitives.
 
+    [<MethodImpl(MethodImplOptions.AggressiveInlining)>]
     let readByte () : int =
         if pos < fin then
             let b = int data.[pos]
@@ -172,13 +205,14 @@ type SliceDecoder(ctx: DecodeContext, pic: Picture) =
         let b1 = readByte ()
         value <- (b0 <<< 8) ||| b1
 
+    [<MethodImpl(MethodImplOptions.AggressiveInlining)>]
     let decodeBin (ci: int) : int =
         let m = int models.[ci]
-        let lps = int rangeTabLps.[((m >>> 1) <<< 2) + ((range >>> 6) &&& 3)]
+        let lps = int rangeTab.[((m >>> 1) <<< 2) + ((range >>> 6) &&& 3)]
         range <- range - lps
         let scaled = range <<< 7
         if value < scaled then
-            models.[ci] <- nextMps.[m]
+            models.[ci] <- nextMpsT.[m]
             if scaled < (256 <<< 7) then
                 range <- scaled >>> 6
                 value <- value <<< 1
@@ -188,16 +222,17 @@ type SliceDecoder(ctx: DecodeContext, pic: Picture) =
                     value <- value ||| readByte ()
             m &&& 1
         else
-            let nb = int renormTable.[lps >>> 3]
+            let nb = int renormT.[lps >>> 3]
             value <- (value - scaled) <<< nb
             range <- lps <<< nb
-            models.[ci] <- nextLps.[m]
+            models.[ci] <- nextLpsT.[m]
             bitsNeeded <- bitsNeeded + nb
             if bitsNeeded >= 0 then
                 value <- value ||| (readByte () <<< bitsNeeded)
                 bitsNeeded <- bitsNeeded - 8
             (m &&& 1) ^^^ 1
 
+    [<MethodImpl(MethodImplOptions.AggressiveInlining)>]
     let decodeBypass () : int =
         value <- value <<< 1
         bitsNeeded <- bitsNeeded + 1
@@ -210,11 +245,30 @@ type SliceDecoder(ctx: DecodeContext, pic: Picture) =
             1
         else 0
 
-    let decodeBypassBits (n: int) : int =
-        let mutable v = 0
-        for _ in 1 .. n do
-            v <- (v <<< 1) ||| decodeBypass ()
+    /// n bypass bins (n <= 8) decoded together: the same arithmetic as n decodeBypass calls.
+    let decodeBypassChunk (n: int) : int =
+        value <- value <<< n
+        bitsNeeded <- bitsNeeded + n
+        if bitsNeeded >= 0 then
+            value <- value ||| (readByte () <<< bitsNeeded)
+            bitsNeeded <- bitsNeeded - 8
+        let scaled = range <<< 7
+        let mutable v = value / scaled
+        if v >= (1 <<< n) then v <- (1 <<< n) - 1
+        value <- value - v * scaled
         v
+
+    let decodeBypassBits (n: int) : int =
+        if n <= 0 then 0
+        elif n <= 8 then (if n = 1 then decodeBypass () else decodeBypassChunk n)
+        else
+            let mutable v = 0
+            let mutable left = n
+            while left > 0 do
+                let take = if left > 8 then 8 else left
+                v <- (v <<< take) ||| decodeBypassChunk take
+                left <- left - take
+            v
 
     let decodeTerminate () : int =
         range <- range - 2
@@ -244,7 +298,7 @@ type SliceDecoder(ctx: DecodeContext, pic: Picture) =
         elif zAddr.[(yN >>> 2) * w4 + (xN >>> 2)] > zAddr.[(yC >>> 2) * w4 + (xC >>> 2)] then false
         else
             let ctbN = (yN >>> log2Ctb) * ctbW + (xN >>> log2Ctb)
-            pic.CtbSliceAddr.[ctbN] = sliceAddrRs && lay.TileId.[ctbN] = curTileId
+            ctbSliceAddrA.[ctbN] = sliceAddrRs && tileIdA.[ctbN] = curTileId
 
     let planeOf (cIdx: int) = if cIdx = 0 then planeY elif cIdx = 1 then planeCb else planeCr
 
@@ -252,7 +306,7 @@ type SliceDecoder(ctx: DecodeContext, pic: Picture) =
     // Intra prediction (8.4.4.2).
 
     /// Predict the (1 <<< log2) square block at (xTb, yTb) of component cIdx (component sample units) into the picture.
-    let predictIntra (cIdx: int) (xTb: int) (yTb: int) (log2: int) (mode: int) =
+    let predictIntraImpl (cIdx: int) (xTb: int) (yTb: int) (log2: int) (mode: int) =
         let n = 1 <<< log2
         let plane = planeOf cIdx
         let stride = if cIdx = 0 then picW else cw
@@ -368,7 +422,7 @@ type SliceDecoder(ctx: DecodeContext, pic: Picture) =
                 for yy in 1 .. n - 1 do
                     plane.[o + yy * stride] <- uint16 ((src.[c - 1 - yy] + 3 * dc + 2) >>> 2)
         else
-            let angle = intraPredAngle.[mode]
+            let angle = angleT.[mode]
             let rb = 32 // offset of ref index 0 in refA
             if mode >= 18 then
                 for k in 0 .. n do
@@ -376,7 +430,7 @@ type SliceDecoder(ctx: DecodeContext, pic: Picture) =
                 if angle < 0 then
                     let last = (n * angle) >>> 5
                     if last < -1 then
-                        let inv = invAngle.[mode]
+                        let inv = invAngleT.[mode]
                         for k in last .. -1 do
                             refA.[rb + k] <- src.[c - ((k * inv + 128) >>> 8)]
                 else
@@ -405,7 +459,7 @@ type SliceDecoder(ctx: DecodeContext, pic: Picture) =
                 if angle < 0 then
                     let last = (n * angle) >>> 5
                     if last < -1 then
-                        let inv = invAngle.[mode]
+                        let inv = invAngleT.[mode]
                         for k in last .. -1 do
                             refA.[rb + k] <- src.[c + ((k * inv + 128) >>> 8)]
                 else
@@ -427,6 +481,13 @@ type SliceDecoder(ctx: DecodeContext, pic: Picture) =
                     for xx in 0 .. n - 1 do
                         let v = l0 + ((src.[c + 1 + xx] - corner) >>> 1)
                         plane.[o + xx] <- uint16 (if v < 0 then 0 elif v > maxVal then maxVal else v)
+
+    let predictIntra (cIdx: int) (xTb: int) (yTb: int) (log2: int) (mode: int) =
+        if Profile.Enabled then
+            let t0 = Profile.now ()
+            predictIntraImpl cIdx xTb yTb log2 mode
+            Profile.Predict <- Profile.Predict + (Profile.now () - t0)
+        else predictIntraImpl cIdx xTb yTb log2 mode
 
     // ------------------------------------------------------------------------------------------
     // QP handling.
@@ -506,12 +567,12 @@ type SliceDecoder(ctx: DecodeContext, pic: Picture) =
         if lastX >= n || lastY >= n then invalid "hevc: last significant coefficient outside the block"
         let sbLog2 = log2 - 2
         let sbSize = 1 <<< sbLog2
-        let sbScanX = scanX.[scanIdx * 4 + sbLog2]
-        let sbScanY = scanY.[scanIdx * 4 + sbLog2]
-        let posScanX = scanX.[scanIdx * 4 + 2]
-        let posScanY = scanY.[scanIdx * 4 + 2]
-        let lastSubBlock = int scanInverse.[scanIdx * 4 + sbLog2].[(lastY >>> 2) * sbSize + (lastX >>> 2)]
-        let lastScanPos = int scanInverse.[scanIdx * 4 + 2].[(lastY &&& 3) * 4 + (lastX &&& 3)]
+        let sbScanX = scanXs.[scanIdx * 4 + sbLog2]
+        let sbScanY = scanYs.[scanIdx * 4 + sbLog2]
+        let posScanX = scanXs.[scanIdx * 4 + 2]
+        let posScanY = scanYs.[scanIdx * 4 + 2]
+        let lastSubBlock = int scanInv.[scanIdx * 4 + sbLog2].[(lastY >>> 2) * sbSize + (lastX >>> 2)]
+        let lastScanPos = int scanInv.[scanIdx * 4 + 2].[(lastY &&& 3) * 4 + (lastX &&& 3)]
         for i in 0 .. 63 do
             csbf.[i] <- 0uy
         // dequantisation parameters
@@ -561,7 +622,7 @@ type SliceDecoder(ctx: DecodeContext, pic: Picture) =
                         let yP = int posScanY.[nn]
                         let sigCtx =
                             if tsContext && tsOrBypass then (if cIdx = 0 then 42 else 16)
-                            elif log2 = 2 then int sigCtxIdxMap4x4.[(yP <<< 2) + xP]
+                            elif log2 = 2 then int sigMap4.[(yP <<< 2) + xP]
                             elif xS = 0 && yS = 0 && nn = 0 then 0
                             else
                                 let mutable s =
@@ -710,8 +771,13 @@ type SliceDecoder(ctx: DecodeContext, pic: Picture) =
         if cbf then
             Array.fill coeffs 0 (n * n) 0
             let qp = if cIdx = 0 then curQpY + qpBdOffY else chromaQp cIdx
+            let t0 = if Profile.Enabled then Profile.now () else 0L
             residualCoding log2 cIdx qp predMode
+            let t1 = if Profile.Enabled then Profile.now () else 0L
             computeResidual log2 cIdx predMode
+            if Profile.Enabled then
+                Profile.Parse <- Profile.Parse + (t1 - t0)
+                Profile.Transform <- Profile.Transform + (Profile.now () - t1)
         elif ccp then
             Array.fill res 0 (n * n) 0
         if cbf || ccp then
@@ -1235,6 +1301,7 @@ let decodePicture (ctx: DecodeContext) (sps: Sps) (ppsOf: int -> Pps) (data: byt
     let pps = ppsOf first.PpsId
     let pic = Picture(ctx, sps, pps)
     let dec = SliceDecoder(ctx, pic)
+    let t0 = if Profile.Enabled then Profile.now () else 0L
     let mutable partial = false
     let mutable decodedAny = false
     let mutable stop = false
@@ -1255,6 +1322,12 @@ let decodePicture (ctx: DecodeContext) (sps: Sps) (ppsOf: int -> Pps) (data: byt
                 ctx.Release(int64 rbsp.Data.Length)
     for ctb in 0 .. pic.Layout.NumCtbs - 1 do
         if pic.CtbDecoded.[ctb] = 0uy then partial <- true
+    let t1 = if Profile.Enabled then Profile.now () else 0L
     HevcFilter.deblock pic
+    let t2 = if Profile.Enabled then Profile.now () else 0L
     HevcFilter.sao pic
+    if Profile.Enabled then
+        Profile.Slice <- Profile.Slice + (t1 - t0)
+        Profile.Deblock <- Profile.Deblock + (t2 - t1)
+        Profile.Sao <- Profile.Sao + (Profile.now () - t2)
     pic, partial

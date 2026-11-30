@@ -1,6 +1,7 @@
 /// Benchmark: decode time per megapixel, Rbt.Image vs the native reference
 /// (tests/.cache/ref/refdecode: stb_image 2.30 and libwebp 1.5.0, built -O2, the code the
-/// browser's former native helper ran). Both decode the first frame at full size; ours
+/// browser's former native helper ran; HEIC: tests/.cache/ref/heic/refheic, libheif 1.20.2 with libde265, whose
+/// grid tiles are decoded on several threads). Both decode the first frame at full size; ours
 /// includes premultiplication (what the browser receives), the native one the decode only.
 module Rbt.Image.Tests.Bench
 
@@ -37,10 +38,11 @@ let private oursMs (data: byte[]) (opts: DecodeOptions) : float option =
 
 let run (repo: string) (dirs: string list) (scalarToo: bool) : int =
     let refTool = Path.Combine(repo, "tests", ".cache", "ref", "refdecode")
+    let heicTool = Path.Combine(repo, "tests", ".cache", "ref", "heic", "refheic")
     let files =
         dirs
         |> List.collect (fun d -> Directory.GetFiles d |> Array.toList)
-        |> List.filter (fun f -> [ ".png"; ".jpg"; ".jpeg"; ".gif"; ".bmp"; ".webp" ] |> List.contains (Path.GetExtension(f).ToLowerInvariant()))
+        |> List.filter (fun f -> [ ".png"; ".jpg"; ".jpeg"; ".gif"; ".bmp"; ".webp"; ".heic" ] |> List.contains (Path.GetExtension(f).ToLowerInvariant()))
         |> List.sort
     let opts = DecodeOptions.Default
     printfn "| file | format | size | MP | native ms | ours ms | ratio | native ms/MP | ours ms/MP |%s" (if scalarToo then " scalar ms | scalar ratio |" else "")
@@ -63,7 +65,7 @@ let run (repo: string) (dirs: string list) (scalarToo: bool) : int =
                 else None
             // Native iterations: enough for about a second.
             let iters = max 3 (min 500 (int (1000.0 / max 0.5 (defaultArg ours 10.0))))
-            let native = nativeNs refTool f iters |> Option.map (fun ns -> ns / 1e6)
+            let native = nativeNs (if Path.GetExtension(f).ToLowerInvariant() = ".heic" then heicTool else refTool) f iters |> Option.map (fun ns -> ns / 1e6)
             let fmt = sprintf "%A" info.Format
             match ours, native with
             | Some o, Some n ->

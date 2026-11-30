@@ -51,6 +51,7 @@ let main argv =
             0
         else files |> List.map Heic.info |> List.fold max 0
     | "heic-test" :: _ -> Heic.test (repoRoot ())
+    | "heic-profile" :: files -> files |> List.filter (fun a -> not (a.StartsWith "--")) |> List.map Heic.profile |> List.fold max 0
     | "heic-rgb" :: file :: _ -> Heic.rgbTest (repoRoot ()) file
     | "heic-planes" :: rest ->
         let file = rest |> List.tryFind (fun a -> not (a.StartsWith "--") && File.Exists a)

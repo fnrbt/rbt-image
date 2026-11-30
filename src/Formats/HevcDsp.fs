@@ -69,11 +69,47 @@ type TransformScratch() =
     member val Scr : int[] = Array.zeroCreate 256
     member val Tmp : int[] = Array.zeroCreate 1024
 
+#if !FABLE_COMPILER && !NETSTANDARD2_0
+/// Vector twin of the scalar transform below for blocks of 8x8 and larger: the same sums in the same int32
+/// arithmetic, computed for Vector<int>.Count outputs at a time (so the results are identical).
+let private inverseDctVector (s: TransformScratch) (log2: int) (coeffs: int[]) (maxX: int) (maxY: int) (res: int[]) (bdShift: int) =
+    let n = 1 <<< log2
+    let step = 32 / n
+    let cnt = System.Numerics.Vector<int>.Count
+    let add = 1 <<< (bdShift - 1)
+    let tmp = s.Tmp
+    let nvx = (maxX + cnt) / cnt
+    let lo = System.Numerics.Vector<int>(-32768)
+    let hi = System.Numerics.Vector<int>(32767)
+    let rnd1 = System.Numerics.Vector<int>(64)
+    // Columns: tmp.[yOut][x] = clip16((sum over k of M[k][yOut] * coeffs[k][x] + 64) >> 7), for x < nvx * cnt.
+    for yOut in 0 .. n - 1 do
+        for vx in 0 .. nvx - 1 do
+            let mutable acc = System.Numerics.Vector<int>.Zero
+            for k in 0 .. maxY do
+                acc <- acc + System.Numerics.Vector<int>(matrix32.[k * step * 32 + yOut]) * System.Numerics.Vector<int>(coeffs, k * n + vx * cnt)
+            let g = System.Numerics.Vector.ShiftRightArithmetic(acc + rnd1, 7)
+            System.Numerics.Vector.Min(System.Numerics.Vector.Max(g, lo), hi).CopyTo(tmp, yOut * n + vx * cnt)
+    // Rows.
+    let addV = System.Numerics.Vector<int>(add)
+    for y in 0 .. n - 1 do
+        for xv in 0 .. n / cnt - 1 do
+            let mutable acc = System.Numerics.Vector<int>.Zero
+            for k in 0 .. maxX do
+                acc <- acc + System.Numerics.Vector<int>(tmp.[y * n + k]) * System.Numerics.Vector<int>(matrix32, k * step * 32 + xv * cnt)
+            System.Numerics.Vector.ShiftRightArithmetic(acc + addV, bdShift).CopyTo(res, y * n + xv * cnt)
+#endif
+
 /// Inverse transform of an n x n block of coefficients (row-major, coeffs.[y * n + x]) into
 /// res.[y * n + x]. `maxX` / `maxY` bound the nonzero coefficients. bdShift = 20 - bitDepth.
 let inverseDct (s: TransformScratch) (log2: int) (coeffs: int[]) (maxX: int) (maxY: int) (res: int[]) (bdShift: int) =
     let n = 1 <<< log2
     let add = 1 <<< (bdShift - 1)
+#if !FABLE_COMPILER && !NETSTANDARD2_0
+    if (maxX <> 0 || maxY <> 0) && log2 >= 3 && Rbt.Image.Codecs.Simd.enabled () && System.Numerics.Vector<int>.Count <= n then
+        inverseDctVector s log2 coeffs maxX maxY res bdShift
+    else
+#endif
     if maxX = 0 && maxY = 0 then
         let g = (64 * coeffs.[0] + 64) >>> 7
         let g = if g < -32768 then -32768 elif g > 32767 then 32767 else g

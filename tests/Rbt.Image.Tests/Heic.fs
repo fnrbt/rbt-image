@@ -441,9 +441,11 @@ let private unitTests () =
     (match ImageDecoder.Probe rotated with
      | Ok i -> check "irot 90 swaps the display size and gives orientation 8" (i.Width = 48 && i.Height = 64 && i.Orientation = 8 && i.Format = ImageFormat.Heic)
      | Error e -> check (sprintf "probe rotated: %A" e) false)
+    // The synthetic file's slice data is not real HEVC: decoding gives a partial picture or a clean error.
     (match ImageDecoder.Decode good with
-     | Error(UnsupportedFormat ImageFormat.Heic) -> ()
-     | r -> check (sprintf "decode of a valid file: %A" r) false)
+     | Ok img -> check "decode of the synthetic file is partial" img.IsPartial
+     | Error(InternalError m) -> check (sprintf "internal error decoding the synthetic file: %s" m) false
+     | Error _ -> ())
     // Every truncation and every single-byte damage must be an error or a clean result, never an exception.
     let mutable internalErrors = 0
     for n in 0 .. good.Length - 1 do
@@ -648,3 +650,40 @@ let rgbTest (repo: string) (file: string) : int =
                 printfn "%s %dx%d: %d of %d pixels differ from libheif (max channel difference %d); decode %.0f ms (best %.0f, first %.0f)"
                     (Path.GetFileName file) b.Width b.Height bad rp.Length maxd times.[times.Count / 2] times.[0] 0.0
                 if bad = 0 then 0 else 1
+
+/// Where the time of a HEIC decode goes (single thread, after warm-up).
+let profile (file: string) : int =
+    Heic.maxThreads <- 1
+    let bytes = File.ReadAllBytes file
+    let run () =
+        let ctx = DecodeContext()
+        let sw = Diagnostics.Stopwatch.StartNew()
+        let a = Heic.analyze bytes
+        let pl = Heic.decodePlanes ctx bytes a
+        let tPlanes = sw.Elapsed.TotalMilliseconds
+        let px = HeicPixels.toArgb ctx pl { HeicPixels.defaultColour with FullRange = true }
+        let tColour = sw.Elapsed.TotalMilliseconds - tPlanes
+        ignore px
+        tPlanes, tColour
+    for _ in 1 .. 3 do run () |> ignore
+    HevcSlice.Profile.Enabled <- true
+    HevcSlice.Profile.Slice <- 0L
+    HevcSlice.Profile.Deblock <- 0L
+    HevcSlice.Profile.Sao <- 0L
+    HevcSlice.Profile.Parse <- 0L
+    HevcSlice.Profile.Transform <- 0L
+    HevcSlice.Profile.Predict <- 0L
+    let n = 5
+    let mutable p = 0.0
+    let mutable c = 0.0
+    for _ in 1 .. n do
+        let a, b = run ()
+        p <- p + a
+        c <- c + b
+    let ms (t: int64) = float t * 1000.0 / float Diagnostics.Stopwatch.Frequency / float n
+    printfn "%s: planes %.1f ms (slice data %.1f, deblock %.1f, sao %.1f, other %.1f), colour conversion %.1f ms"
+        (Path.GetFileName file) (p / float n) (ms HevcSlice.Profile.Slice) (ms HevcSlice.Profile.Deblock) (ms HevcSlice.Profile.Sao)
+        (p / float n - ms HevcSlice.Profile.Slice - ms HevcSlice.Profile.Deblock - ms HevcSlice.Profile.Sao) (c / float n)
+    printfn "    inside slice data: coefficient parsing %.1f ms, inverse transform %.1f ms, intra prediction %.1f ms"
+        (ms HevcSlice.Profile.Parse) (ms HevcSlice.Profile.Transform) (ms HevcSlice.Profile.Predict)
+    0

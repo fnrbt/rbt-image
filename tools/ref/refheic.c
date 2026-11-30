@@ -9,6 +9,8 @@
  *                                    chroma format and bit depth, no colour conversion, no
  *                                    transformations (grids are composed by libheif)
  *
+ *   refheic bench <in> <iterations> median nanoseconds of decoding the primary image to RGBA (decode only, no output)
+ *
  *   refheic encode <in.y4m> <out.heic> <quality> [thumb=N] [key=value...]
  *                                    corpus generator (tools/corpus/gen-heic.py): encodes a y4m file of any
  *                                    layout the writer there produces (C420/C422/C444/Cmono, 8 to 12 bit,
@@ -24,6 +26,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 static unsigned char *read_file(const char *path, size_t *len) {
     FILE *f = fopen(path, "rb");
@@ -125,8 +128,44 @@ static int encode_main(int argc, char **argv) {
     return 0;
 }
 
+static int cmp_double(const void *a, const void *b) {
+    double x = *(const double *)a, y = *(const double *)b;
+    return x < y ? -1 : x > y;
+}
+
+static int bench_main(int argc, char **argv) {
+    if (argc < 4) { fprintf(stderr, "usage: refheic bench <in> <iterations>\n"); return 2; }
+    size_t n;
+    unsigned char *buf = read_file(argv[2], &n);
+    if (!buf) { fprintf(stderr, "cannot read %s\n", argv[2]); return 2; }
+    int iters = atoi(argv[3]);
+    if (iters < 1) iters = 1;
+    struct heif_context *ctx = heif_context_alloc();
+    struct heif_error err = heif_context_read_from_memory_without_copy(ctx, buf, n, NULL);
+    if (err.code) return fail("read", err);
+    struct heif_image_handle *h;
+    err = heif_context_get_primary_image_handle(ctx, &h);
+    if (err.code) return fail("primary", err);
+    struct heif_decoding_options *opt = heif_decoding_options_alloc();
+    double *t = (double *)malloc(sizeof(double) * (iters + 1));
+    for (int i = 0; i <= iters; i++) {
+        struct timespec a, b;
+        clock_gettime(CLOCK_MONOTONIC, &a);
+        struct heif_image *img;
+        err = heif_decode_image(h, &img, heif_colorspace_RGB, heif_chroma_interleaved_RGBA, opt);
+        if (err.code) return fail("decode", err);
+        clock_gettime(CLOCK_MONOTONIC, &b);
+        heif_image_release(img);
+        t[i] = (b.tv_sec - a.tv_sec) * 1e9 + (b.tv_nsec - a.tv_nsec);
+    }
+    qsort(t + 1, iters, sizeof(double), cmp_double); /* t[0] is the warm-up */
+    printf("%.0f ns\n", t[1 + iters / 2]);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "encode")) return encode_main(argc, argv);
+    if (argc > 1 && !strcmp(argv[1], "bench")) return bench_main(argc, argv);
     if (argc < 4) { fprintf(stderr, "usage: refheic decode|planes|info <in> <out>\n"); return 2; }
     int planes = !strcmp(argv[1], "planes");
     size_t n;
