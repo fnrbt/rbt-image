@@ -37,12 +37,11 @@ let subH (chroma: int) = if chroma = 1 then 2 else 1
 /// edges clamped), which it applies before cropping at an offset that is odd in a subsampled direction.
 /// (libheif's own border rows and columns are inconsistent with this filter, so images cropped that way differ
 /// from it in the pixels that touch the picture border.)
-let private upsample444 (ctx: DecodeContext) (p: Planes) : Planes =
+let private upsample444To (ctx: DecodeContext) (p: Planes) (horizontal: bool) (vertical: bool) : Planes =
     let cw = p.ChromaWidth
     let ch = p.ChromaHeight
     let w = p.Width
     let h = p.Height
-    let vertical = p.ChromaFormat = 1
     let up (src: uint16[]) : uint16[] =
         let dst = ctx.Alloc<uint16>(int64 w * int64 h, 2)
         let inline at (x: int) (y: int) =
@@ -53,14 +52,18 @@ let private upsample444 (ctx: DecodeContext) (p: Planes) : Planes =
             let i = y >>> (if vertical then 1 else 0)
             let j = if not vertical then i elif y &&& 1 = 0 then i - 1 else i + 1
             for x in 0 .. w - 1 do
-                let ci = x >>> 1
-                let cj = if x &&& 1 = 0 then ci - 1 else ci + 1
+                let ci = if horizontal then x >>> 1 else x
+                let cj = if not horizontal then ci elif x &&& 1 = 0 then ci - 1 else ci + 1
                 dst.[y * w + x] <-
-                    if vertical then
+                    if horizontal && vertical then
                         uint16 ((3 * (3 * at ci i + at cj i) + (3 * at ci j + at cj j) + 8) >>> 4)
-                    else uint16 ((3 * at ci i + at cj i + 2) >>> 2)
+                    elif horizontal then uint16 ((3 * at ci i + at cj i + 2) >>> 2)
+                    else uint16 ((3 * at ci i + at ci j + 2) >>> 2)
         dst
     { p with Cb = up p.Cb; Cr = up p.Cr; ChromaFormat = 3; ChromaWidth = w; ChromaHeight = h }
+
+let private upsample444 (ctx: DecodeContext) (p: Planes) : Planes =
+    upsample444To ctx p true (p.ChromaFormat = 1)
 
 /// Crop to the luma rectangle (x, y, w, h). Chroma planes are cut at the floor of the offset, as libheif does.
 let crop (ctx: DecodeContext) (p0: Planes) (x: int) (y: int) (w: int) (h: int) : Planes =
@@ -135,7 +138,10 @@ let rotateMirror (ctx: DecodeContext) (p: Planes) (quarter: int) (flipV: bool) (
                 let c16 = Array.map uint16 p.Coverage
                 let r, _, _ = remap ctx c16 p.Width p.Height quarter flipV flipH
                 Array.map byte r
-        { p with Width = w; Height = h; Y = y; Cb = cb; Cr = cr; ChromaWidth = cw; ChromaHeight = ch; Alpha = a; Coverage = cov }
+        let turned = { p with Width = w; Height = h; Y = y; Cb = cb; Cr = cr; ChromaWidth = cw; ChromaHeight = ch; Alpha = a; Coverage = cov }
+        // A quarter turn of 4:2:2 leaves chroma that is subsampled vertically only, a layout libheif has no
+        // converter for: it brings the chroma to full size first, with the same bilinear filter as above.
+        if p.ChromaFormat = 2 && quarter &&& 1 = 1 then upsample444To ctx turned false true else turned
 
 // ---------------------------------------------------------------------------------
 // float32 emulation for the browser build: libheif computes in float, and the last bit decides a few rounding cases.

@@ -64,8 +64,8 @@ type ImageDecoder =
 
     /// Decode to pixels (see Bitmap for the layout).
     static member Decode(data: byte[], options: DecodeOptions) : Result<DecodedImage, DecodeError> =
-        let ctx = DecodeContext(options)
         let run () =
+            let ctx = DecodeContext(options)
             let format = ImageDecoder.DetectFormat data
             let info, raw =
                 match format with

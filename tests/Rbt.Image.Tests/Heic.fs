@@ -570,6 +570,20 @@ let private behaviour (repo: string) =
             | Ok a, Ok b -> a.Frames.[0].Bitmap.Pixels = b.Frames.[0].Bitmap.Pixels
             | _ -> false
         check "grid decode identical on 1 and 4 threads" one
+        // 4:2:2 turned by a quarter used to throw IndexOutOfRange in the colour conversion (chroma then subsampled
+        // vertically only); it decodes, to the size of the turned picture (pixels: the conformance gate vs libheif).
+        for name, w, h in [ "gen-422-irot90.heic", 40, 72; "gen-422-irot270-imir1.heic", 40, 72
+                            "gen-422-grid-irot90.heic", 90, 120; "gen-422-grid-irot270-imir1.heic", 90, 120
+                            "gen-422-grid-imir0.heic", 120, 90 ] do
+            for opts in [ DecodeOptions.Default; { DecodeOptions.Default with MaxWidth = 50; MaxHeight = 50 } ] do
+                match ImageDecoder.Decode(load name, opts) with
+                | Ok img ->
+                    let b = img.Frames.[0].Bitmap
+                    check (sprintf "%s decodes (max %d)" name opts.MaxWidth) (b.Width <= w && b.Height <= h && (opts.MaxWidth > 0 || (b.Width = w && b.Height = h)))
+                | Error e -> check (sprintf "%s: %A" name e) false
+        // No exception leaves the entry points, whatever the arguments.
+        check "Decode with null options is an error, not an exception" (match ImageDecoder.Decode(load "gen-irot90.heic", Unchecked.defaultof<DecodeOptions>) with Error _ -> true | Ok _ -> false)
+        check "Rendition.make with null data is an error" (match Rendition.make null RenditionOptions.Default with Error _ -> true | Ok _ -> false)
 
 let test (repo: string) : int =
     unitTests ()

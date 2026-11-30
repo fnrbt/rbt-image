@@ -134,8 +134,7 @@ module Rendition =
             | _ -> null
         with _ -> null
 
-    /// Decode, shrink, orient and encode. Never throws.
-    let make (data: byte[]) (options: RenditionOptions) : Result<RenditionResult, DecodeError> =
+    let private makeUnguarded (data: byte[]) (options: RenditionOptions) : Result<RenditionResult, DecodeError> =
         let max = if options.MaxDimension < 0 then 0 else options.MaxDimension
         let decodeOptions =
             { DecodeOptions.Default with
@@ -169,3 +168,9 @@ module Rendition =
                      Height = bitmap.Height
                      Format = ImageFormat.Jpeg
                      SourceFormat = img.Info.Format }
+
+    /// Decode, shrink, orient and encode. Never throws: unexpected exceptions come back as InternalError.
+    let make (data: byte[]) (options: RenditionOptions) : Result<RenditionResult, DecodeError> =
+        match Codec.run (fun () -> makeUnguarded data options) with
+        | Ok r -> r
+        | Error e -> Error e

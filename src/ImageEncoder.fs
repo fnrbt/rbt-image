@@ -12,7 +12,7 @@ type ImageEncoder =
     /// on .NET and in Fable; it holds no EXIF or other metadata (only JFIF and, if given, the ICC profile).
     static member EncodeJpeg(bitmap: Bitmap, options: JpegEncodeOptions) : Result<byte[], DecodeError> =
         Codec.run (fun () ->
-            if isNull bitmap.Pixels then invalid "jpeg encode: no pixels"
+            if isNull (box bitmap) || isNull bitmap.Pixels then invalid "jpeg encode: no pixels"
             JpegEncode.encode bitmap.Width bitmap.Height bitmap.Pixels options)
 
     static member EncodeJpeg(bitmap: Bitmap) : Result<byte[], DecodeError> =

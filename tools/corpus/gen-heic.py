@@ -314,6 +314,16 @@ if __name__ == '__main__':
     rewrite('gen-grid-3x2-180x90.heic', 'gen-grid-irot90.heic', [irot(1)])
     rewrite('gen-grid-3x2-180x90.heic', 'gen-grid-irot270-imir1.heic', [irot(3), imir(1)])
     rewrite('gen-grid-3x2-180x90.heic', 'gen-grid-clap-irot1.heic', [clap(160, 80, -4, 1), irot(1)])
+    # 4:2:2 (the chroma planes are subsampled in one direction only): a turned picture, plain and as a grid
+    rewrite('gen-422-8bit-72x40.heic', 'gen-422-irot90.heic', [irot(1)])
+    rewrite('gen-422-8bit-72x40.heic', 'gen-422-irot270-imir1.heic', [irot(3), imir(1)])
+    for i in range(4):
+        encode('tile%d.tmp.heic' % i, 64, 48, chroma=422, quality=60, params=['chroma=422', 'x265:ctu=32'], seed=40 + i)
+    build_grid(['tile%d.tmp.heic' % i for i in range(4)], 2, 2, 120, 90, 'gen-422-grid-2x2-120x90.heic')
+    for i in range(4): os.remove(os.path.join(out, 'tile%d.tmp.heic' % i))
+    rewrite('gen-422-grid-2x2-120x90.heic', 'gen-422-grid-irot90.heic', [irot(1)])
+    rewrite('gen-422-grid-2x2-120x90.heic', 'gen-422-grid-irot270-imir1.heic', [irot(3), imir(1)])
+    rewrite('gen-422-grid-2x2-120x90.heic', 'gen-422-grid-imir0.heic', [imir(0)])
     # an Exif item (orientation 1) for the primary item, next to no thumbnail
     d = open(os.path.join(out, 'gen-420-8bit-130x66.heic'), 'rb').read()
     open(os.path.join(out, 'gen-420-8bit-exif.heic'), 'wb').write(add_exif(d))
