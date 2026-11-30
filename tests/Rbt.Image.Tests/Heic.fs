@@ -518,9 +518,63 @@ let private corpusProbe (repo: string) =
         else printfn "INFO  %s: no libheif reference (run tools/conformance.sh --refs-only)" rel
     printfn "heic-test: %d corpus files, %d compared with libheif" files.Length compared
 
+/// Decoder behaviour on real files: truncation, options, alpha, orientation.
+let private behaviour (repo: string) =
+    let dir = Path.Combine(repo, "tests", "corpus", "heic")
+    let load n = File.ReadAllBytes(Path.Combine(dir, n))
+    if Directory.Exists dir then
+        // A truncated file gives a partial picture (decoded CTBs, the rest transparent) or a clean error, never an exception.
+        let full = load "nokia-C006.heic"
+        for pct in [ 95; 80; 50; 20 ] do
+            let cut = Array.sub full 0 (full.Length * pct / 100)
+            match ImageDecoder.Decode cut with
+            | Ok img ->
+                check (sprintf "truncated at %d%%: partial" pct) img.IsPartial
+                let px = img.Frames.[0].Bitmap.Pixels
+                check (sprintf "truncated at %d%%: decoded part is opaque, the rest transparent" pct)
+                    (px.[0] >>> 24 = 255u && px.[px.Length - 1] >>> 24 = 0u)
+            | Error(InternalError m) -> check (sprintf "truncated at %d%%: internal error %s" pct m) false
+            | Error _ -> ()
+        // Rotation is applied unless ApplyOrientation is false; the size follows.
+        let rot = load "gen-irot90.heic"
+        (match ImageDecoder.Decode(rot, DecodeOptions.Default), ImageDecoder.Decode(rot, { DecodeOptions.Default with ApplyOrientation = false }) with
+         | Ok a, Ok b ->
+            let ba, bb = a.Frames.[0].Bitmap, b.Frames.[0].Bitmap
+            check "irot applied: display size" (ba.Width = bb.Height && ba.Height = bb.Width)
+            check "irot applied: the same pixels turned" (ba.Pixels.[0] = bb.Pixels.[(bb.Height - 1) * bb.Width] || ba.Pixels.[0] = bb.Pixels.[bb.Width - 1])
+         | _ -> check "decode of gen-irot90" false)
+        // Alpha comes from the auxiliary item, premultiplied by default.
+        let alpha = load "gen-420-8bit-alpha-64x48.heic"
+        (match ImageDecoder.Decode(alpha, { DecodeOptions.Default with Premultiply = false }), ImageDecoder.Decode(alpha, DecodeOptions.Default) with
+         | Ok s, Ok p ->
+            let sp, pp = s.Frames.[0].Bitmap.Pixels, p.Frames.[0].Bitmap.Pixels
+            check "alpha: some pixels are not opaque" (sp |> Array.exists (fun v -> v >>> 24 < 255u))
+            check "alpha: premultiplied output matches straight output" (Array.forall2 (fun (a: uint32) (b: uint32) -> Codecs.PixelBuffer.premultiplyPixel a = b) sp pp)
+         | _ -> check "decode of the alpha file" false)
+        // Downscaling bound.
+        (match ImageDecoder.Decode(full, { DecodeOptions.Default with MaxWidth = 320; MaxHeight = 320 }) with
+         | Ok img -> check "MaxWidth/MaxHeight bound the size" (img.Frames.[0].Bitmap.Width <= 320 && img.Frames.[0].Bitmap.Height <= 320)
+         | Error e -> check (sprintf "downscaled decode: %A" e) false)
+        // The allocation budget is honoured (also by the tile workers of a grid).
+        let grid = load "nokia-C022.heic"
+        (match ImageDecoder.Decode(grid, { DecodeOptions.Default with Limits = { DecodeLimits.Default with MaxAllocationBytes = 4_000_000L } }) with
+         | Error(LimitExceeded _) -> ()
+         | r -> check (sprintf "allocation limit on a grid: %A" (r |> Result.map (fun i -> i.IsPartial))) false)
+        // The thread count does not change the result.
+        let one =
+            Heic.maxThreads <- 1
+            let r = ImageDecoder.Decode(grid)
+            Heic.maxThreads <- 4
+            let r4 = ImageDecoder.Decode(grid)
+            match r, r4 with
+            | Ok a, Ok b -> a.Frames.[0].Bitmap.Pixels = b.Frames.[0].Bitmap.Pixels
+            | _ -> false
+        check "grid decode identical on 1 and 4 threads" one
+
 let test (repo: string) : int =
     unitTests ()
     corpusProbe repo
+    behaviour repo
     if failures.Value = 0 then
         printfn "heic-test: ok"
         0

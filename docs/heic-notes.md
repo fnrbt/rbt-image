@@ -1,7 +1,75 @@
-# HEIC: what real files use
+# HEIC: status and what real files use
 
-Findings from phase 1 (container, parameter sets, slice headers; no pixel decoding yet). They tell the HEVC
-intra decoder of phase 2 what to implement first. Everything below was measured with
+## Status after phase 2 (pixels)
+
+`ImageDecoder.Decode` returns real pixels for HEIC. What exists, where, and how it was checked:
+
+| Area | Where | Notes |
+|---|---|---|
+| CABAC, all I-slice syntax elements | `Formats/HevcCabac.fs`, `HevcSlice.fs` | context init for initType 0 only; WPP save/sync, dependent-slice save/restore, tile starts; the next substream is found from the arithmetic decoder position (entry point offsets are parsed but not needed) |
+| Coding quadtree, CU, PU, TU | `HevcSlice.fs` | 2Nx2N / NxN, PCM, transquant bypass, `cu_qp_delta` with QP prediction, `cu_chroma_qp_offset`, 4:0:0 4:2:0 4:2:2 4:4:4, 8 to 12 bit |
+| Residual coding | `HevcSlice.fs` | sign data hiding, transform skip (up to the PPS size), rotation / implicit RDPCM / transform-skip contexts / persistent Rice adaptation (range extensions), scaling lists (default, explicit, predicted, DC) |
+| Transforms | `HevcDsp.fs` | DCT 4..32 and DST 4x4, exact int32 (intermediate clip at 16 bits); scalar and `Vector<int>` paths give identical results |
+| Intra prediction | `HevcSlice.fs` | 35 modes, reference substitution, [1 2 1] and strong smoothing, boundary filters, 4:2:2 mode mapping, cross-component prediction |
+| Deblocking, SAO | `HevcFilter.fs` | whole picture after decoding (deblock, then SAO from a copy); slice / tile boundary flags, pcm / bypass exclusions, SAO offset scaling |
+| Container to pixels | `Heic.fs`, `HeicPixels.fs` | grids (tiles on up to 8 threads on .NET), `clap`, `irot`, `imir`, alpha item, `iden` |
+| Colour | `HeicPixels.fs` | libheif's conversion, see below |
+
+Verification (libheif 1.20.2 + libde265 1.0.16, `tests/.cache/ref/heic/refheic`):
+
+* `Rbt.Image.Tests heic-planes`: the native Y/Cb/Cr planes of **all 41 corpus files libheif can decode, and of soundboard.heic, are
+  bit-exact** (4:0:0, 4:2:0, 4:2:2, 4:4:4; 8, 10 and 12 bit; CTB 16/32/64; WPP; several slices; lossless; transform skip; scaling lists).
+* `tools/conformance.sh`: the 3 files libheif cannot decode fail with an error for us too, the other 41 have **RGBA identical to libheif
+  (tolerance 0)** with the SIMD and with the scalar paths. `soundboard.heic` (not in the corpus) is identical as well.
+* `tools/fable-gate.sh`: the Fable-compiled library decodes the small corpus files to the same pixels as .NET.
+* `tools/fuzz.sh 150000 heic` (seed 1): no crash, hang or over-allocation. The first run found three inputs where a corrupt CABAC initial offset
+  (>= the range) let the decoder state run away into out-of-range indices; they are fixed (the offset is rejected) and kept in `tests/regressions/heic`.
+
+libheif behaviour that the output reproduces (found by fitting its output on lossless sweeps, see `HeicPixels.fs`):
+
+* Matrix and range: `colr nclx` when present, else the SPS VUI (`matrix_coefficients`, `video_full_range_flag`), else BT.601 **limited range**
+  with libheif's literal coefficients (also used for matrix 2). Explicit matrices 1, 4, 5, 6, 7, 9, 10 derive the coefficients from Kr / Kb in float32.
+* Generic path (everything except 4:2:0 full range): float32 arithmetic at the native bit depth, `(int)(v + 0.5f)`, clamp, then `>> (bitDepth - 8)`.
+  Limited range scales luma by `1.1689f` and chroma by `1.1429f`.
+* 4:2:0 **full range**: integer path on the planes reduced to 8 bit, coefficients rounded to 8 fractional bits, `(256 y + c * (C - 128) + 128) >> 8`.
+* Chroma of 4:2:0 and 4:2:2 is replicated (nearest) for the conversion; clap, irot and imir act on the planes (not on RGB), so odd sizes agree.
+* A `clap` whose left offset is odd (4:2:0, 4:2:2) or whose top offset is odd (4:2:0) makes libheif upsample the chroma to 4:4:4 first, bilinearly
+  (`(9a + 3b + 3c + d + 8) >> 4`, `(3a + b + 2) >> 2` for 4:2:2), then crop. Reproduced. libheif's first and last row/column of that upsampling are
+  inconsistent with its own filter (they look like a libheif defect), so such images differ there from libheif's output. No corpus file does that.
+* `imir`: axis bit 0 flips top and bottom, 1 flips left and right (verified now against decoded mirrored files).
+* Alpha: the `auxl` alpha item is decoded like an image and its luma used as alpha (8-bit values; scaled by shifting for deeper alpha), straight;
+  `prem` references are un-premultiplied for the straight-alpha `RawImage`. Undecoded areas of a truncated picture are transparent black.
+
+Known gaps and what is not verified (no corpus file or reference exercises them; the code follows the specification):
+
+* Not implemented (reported as `UnsupportedFeature`): extended precision, CABAC bypass alignment, screen content tools (palette, current-picture reference,
+  adaptive colour transform), separate colour planes, P/B slices, luma and chroma bit depths that differ, bit depth above 12.
+* Implemented but **unverified against a reference**: tiles (`tiles_enabled_flag`, no file has them), PCM, cross-component prediction,
+  chroma QP offset lists, transform-skip rotation / contexts, implicit RDPCM, persistent Rice adaptation, cabac_zero_words, matrix 0 (GBR), mono
+  limited range, alpha deeper than 8 bit, alpha of another size than the image (nearest), `constrained_intra_pred` (a no-op in I slices),
+  4:2:2 beyond the one corpus file, a `clap` after an `irot` (done on the planes whatever `ApplyOrientation` says).
+* `MaxWidth` / `MaxHeight` downscale the whole RGBA canvas after decoding (the HEVC decode itself cannot be reduced); a per-tile reduction would
+  save the full-size canvas of a 12 MP grid but was not done.
+* Speed: see the table below. Single-thread hot spots are CABAC residual parsing (about 35 % of a soundboard-class picture), intra prediction
+  (20 %) and the in-loop filters (20 %).
+
+Speed (this machine, 10 cores, `Rbt.Image.Tests bench tests/.cache/bench-heic`; "native" is libheif + libde265 which decodes the tiles of a grid on threads):
+
+| file | MP | libheif ms (threads) | ours ms, 8 threads | ours ms, 1 thread | ours/native (8 / 1 thread) |
+|---|---|---|---|---|---|
+| gen-420-8bit-640x480 | 0.31 | 7.4 | 8.3 | 8.1 | 1.1x / 1.0x |
+| nokia-C006 (1280x720, 4:2:0 limited) | 0.92 | 41.8 | 55.4 | 54.1 | 1.3x / 1.3x |
+| nokia-C022 (grid 2x2) | 1.38 | 44.4 | 59.9 | 151.3 | 1.4x / 2.9x |
+| nokia-MIAF002 (10 bit, WPP) | 4.19 | 75.8 | 73.0 | 68.1 | 1.0x / 0.9x |
+| nokia-MIAF003 (4:4:4, WPP) | 4.19 | 74.8 | 92.8 | 99.3 | 1.2x / 1.3x |
+| soundboard.heic (grid 8x6, irot) | 12.00 | 201.6 | 182.5 | 525.6 | 0.9x / 2.6x |
+| all six | 23.0 | 19.4 ms/MP | 20.5 ms/MP | 39.4 ms/MP | 1.06x / 2.04x |
+
+(`--threads 1` selects the single-thread column; libheif's own tile threads cannot be switched off in `refheic`, the WPP files are decoded by
+libde265 on one thread. Single-thread time of soundboard.heic: about 44 ms/MP, of which parsing the coefficients is 35 %, intra prediction 20 %,
+deblocking + SAO 20 %, colour conversion 8 %, the inverse transform 8 %.)
+
+Findings from phase 1 (container, parameter sets, slice headers) follow; they were written before the decoder existed and tell what real files use. Everything below was measured with
 `Rbt.Image.Tests heic-info <file> [--summary]` on the corpus in `tests/corpus/heic` and on an iPhone-style
 file (`soundboard.heic`, not in the corpus: unknown licence). libheif 1.20.2 with libde265 1.0.16
 (`tools/ref/build-heic.sh`) is the reference; where this note says "libheif does X" it was read in its source
@@ -64,7 +132,7 @@ persistent_rice_adaptation, cabac_bypass_alignment), SCC. The parsers read all o
 SPS range-extension flags and tile boundaries); if phase 2 implements them it has no real-file conformance data
 for them. 4:2:2 intra needs the chroma mode mapping and two chroma TBs per luma TB: `gen-422-8bit` covers it.
 
-## What phase 2 has to implement
+## What phase 2 had to implement (all of it is done, see the status above)
 
 1. Must (iPhone and every corpus file): CABAC for I slices (SAO syntax, split_cu_flag, part mode, prev_intra_luma_pred,
    intra chroma mode, cu_qp_delta, transform tree, residual coding with sign data hiding), intra prediction for
@@ -85,7 +153,7 @@ for them. 4:2:2 intra needs the chroma mode mapping and two chroma TBs per luma 
   are applied in the order the property association lists them. `ImageInfo.Orientation` is the EXIF equivalent of the net
   rotation and mirroring; with an unusual order (`clap` after `irot`) the decoder needs `HeicInfo.Transforms`.
 * `imir` axis bit 0 flips top and bottom, 1 flips left and right (libheif's reading of the stored bit; the standard's wording
-  is ambiguous). Phase 3 should confirm with a decoded mirrored file.
+  is ambiguous). Confirmed in phase 2: the decoded mirrored corpus files are identical to libheif's output.
 * `iden` (identity) items resolve to their `dimg` input, with the item's own transformations applied after the input's.
 * `ispe` must equal the SPS size after the conformance window (libheif tolerates a mismatch; no corpus file has one, we reject it).
 * NAL length fields of zero (padding after the last NAL unit, `nokia-C034`) are skipped.
@@ -99,6 +167,8 @@ for them. 4:2:2 intra needs the chroma mode mapping and two chroma TBs per luma 
   `refheic decode|planes|info|encode` (tools/ref/refheic.c): RGBA output for the conformance gate, native YCbCr planes (what the HEVC
   decoder produced, for isolating decoder errors from colour conversion), libheif's size/alpha view, and the encoder used by
   `tools/corpus/gen-heic.py`.
-* `tools/conformance.sh`: HEIC files are listed and reported as INFO "HEVC pixel decoder not implemented yet" until the decoder exists;
-  then they are compared with libheif (tolerance 2, to be settled; rule `HeicRef` in `Conformance.fs`).
-* `Rbt.Image.Tests heic-info`, `heic-test`; `tools/fuzz.sh <n> heic` (200,000 runs clean); `tools/fable-gate.sh` includes the HEIC probe of every corpus file.
+* `tools/conformance.sh`: every HEIC file is compared with libheif's RGBA (rule `HeicRef` in `Conformance.fs`, tolerance 0, orientation applied).
+* `Rbt.Image.Tests heic-info`, `heic-test`, `heic-planes`, `heic-rgb`, `heic-profile`; `tools/fuzz.sh <n> heic`; `tools/fable-gate.sh` decodes the small
+  corpus files (`gen-*`, `nokia-C025`) to pixels under Node and compares with .NET, and runs the HEIC probe of every corpus file.
+* `refheic bench <file> <n>` (median libheif decode time) was added for `Rbt.Image.Tests bench`; rebuilding `refheic` alone:
+  `g++ -O2 -o tests/.cache/ref/heic/refheic -x c++ tools/ref/refheic.c -I<prefix>/include -x none <prefix>/lib/libheif.a <prefix>/lib/libde265.a <prefix>/lib/libx265.a -lm -lpthread -ldl`.

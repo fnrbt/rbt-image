@@ -17,6 +17,7 @@ let private usage () =
     eprintfn "  decode <file> [--scalar]                    decode one file and print a summary"
     eprintfn "  fuzz <format> --seed n --from i --to j [--timeout-ms t] [--out dir]"
     eprintfn "  regress [--timeout-ms t]                    decode tests/regressions/**/*.bin"
+    eprintfn "  (any command) --threads n                   threads for decoding the tiles of a HEIC grid (default: processors, at most 8)"
     eprintfn "  bench [--scalar-too] <dir>...               decode time per MP vs the native reference"
     eprintfn "  codec-test                                  unit tests of Inflate, Lzw and Predictors"
     eprintfn "  icc-test                                    ICC transforms against LittleCMS reference samples"
@@ -33,6 +34,9 @@ let main argv =
     let flag f = List.contains f args
     let value name = args |> List.tryFindIndex ((=) name) |> Option.map (fun i -> args.[i + 1])
     if flag "--scalar" then Simd.setEnabled false
+    (match value "--threads" with
+     | Some n -> Formats.Heic.maxThreads <- int n
+     | None -> ())
     match args with
     | "conformance" :: _ -> Conformance.run (repoRoot ()) (value "--filter") (flag "-v")
     | "fuzz" :: format :: _ ->
@@ -57,7 +61,7 @@ let main argv =
         let file = rest |> List.tryFind (fun a -> not (a.StartsWith "--") && File.Exists a)
         Heic.planesTest (repoRoot ()) (value "--filter") file
     | "bench" :: rest ->
-        let dirs = rest |> List.filter (fun a -> not (a.StartsWith "--"))
+        let dirs = rest |> List.filter (fun a -> not (a.StartsWith "--") && Directory.Exists a)
         Bench.run (repoRoot ()) dirs (flag "--scalar-too")
     | "jpeg-orientation" :: _ -> JpegChecks.orientation (repoRoot ())
     | "jpeg-scaled" :: files -> JpegChecks.scaled files

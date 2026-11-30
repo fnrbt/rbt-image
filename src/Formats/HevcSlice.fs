@@ -55,6 +55,19 @@ let private scanInverse : byte[][] =
             inv.[int ys.[i] * size + int xs.[i]] <- byte i
         inv)
 
+/// sig_coeff_flag context pattern of 8x8 and larger blocks (9.3.4.2.5) by (prevCsbf * 16 + yP * 4 + xP), before the additive terms.
+let private sigPattern : byte[] =
+    Array.init 64 (fun i ->
+        let prevCsbf = i / 16
+        let yP = (i % 16) / 4
+        let xP = i % 4
+        let v =
+            if prevCsbf = 0 then (if xP + yP = 0 then 2 elif xP + yP < 3 then 1 else 0)
+            elif prevCsbf = 1 then (if yP = 0 then 2 elif yP = 1 then 1 else 0)
+            elif prevCsbf = 2 then (if xP = 0 then 2 elif xP = 1 then 1 else 0)
+            else 2
+        byte v)
+
 /// The decoder state of one picture: contexts, CABAC engine, per CU / TU state.
 type SliceDecoder(ctx: DecodeContext, pic: Picture) =
     let sps = pic.Sps
@@ -114,6 +127,7 @@ type SliceDecoder(ctx: DecodeContext, pic: Picture) =
     let scanYs = scanY
     let scanInv = scanInverse
     let sigMap4 = sigCtxIdxMap4x4
+    let sigPat = sigPattern
     let angleT = intraPredAngle
     let invAngleT = invAngle
     let ctbSliceAddrA = pic.CtbSliceAddr
@@ -204,6 +218,9 @@ type SliceDecoder(ctx: DecodeContext, pic: Picture) =
         let b0 = readByte ()
         let b1 = readByte ()
         value <- (b0 <<< 8) ||| b1
+        // The arithmetic decoder invariant is offset < range (the spec forbids 510 and 511 here); everything after
+        // this point keeps it, whatever the data, so corrupt data cannot make the state run away.
+        if value >= (510 <<< 7) then invalid "hevc: invalid CABAC initial offset"
 
     [<MethodImpl(MethodImplOptions.AggressiveInlining)>]
     let decodeBin (ci: int) : int =
@@ -564,7 +581,7 @@ type SliceDecoder(ctx: DecodeContext, pic: Picture) =
             let t = lastX
             lastX <- lastY
             lastY <- t
-        if lastX >= n || lastY >= n then invalid "hevc: last significant coefficient outside the block"
+        if lastX < 0 || lastY < 0 || lastX >= n || lastY >= n then invalid "hevc: last significant coefficient outside the block"
         let sbLog2 = log2 - 2
         let sbSize = 1 <<< sbLog2
         let sbScanX = scanXs.[scanIdx * 4 + sbLog2]
@@ -610,6 +627,12 @@ type SliceDecoder(ctx: DecodeContext, pic: Picture) =
                 let prevCsbf =
                     (if xS < sbSize - 1 then int csbf.[yS * 8 + xS + 1] else 0)
                     ||| ((if yS < sbSize - 1 then int csbf.[(yS + 1) * 8 + xS] else 0) <<< 1)
+                // The terms of the sig_coeff_flag context that are constant within the sub-block.
+                let patBase = prevCsbf <<< 4
+                let sigAdd =
+                    (if cIdx = 0 then
+                        (if xS > 0 || yS > 0 then 3 else 0) + (if log2 = 3 then (if scanIdx = 0 then 9 else 15) else 21)
+                     else 27 + (if log2 = 3 then 9 else 12))
                 let mutable nSig = 0
                 let mutable startN = 15
                 if i = lastSubBlock then
@@ -620,23 +643,11 @@ type SliceDecoder(ctx: DecodeContext, pic: Picture) =
                     if nn > 0 || not inferSbDc then
                         let xP = int posScanX.[nn]
                         let yP = int posScanY.[nn]
-                        let sigCtx =
-                            if tsContext && tsOrBypass then (if cIdx = 0 then 42 else 16)
-                            elif log2 = 2 then int sigMap4.[(yP <<< 2) + xP]
-                            elif xS = 0 && yS = 0 && nn = 0 then 0
-                            else
-                                let mutable s =
-                                    if prevCsbf = 0 then (if xP + yP = 0 then 2 elif xP + yP < 3 then 1 else 0)
-                                    elif prevCsbf = 1 then (if yP = 0 then 2 elif yP = 1 then 1 else 0)
-                                    elif prevCsbf = 2 then (if xP = 0 then 2 elif xP = 1 then 1 else 0)
-                                    else 2
-                                if cIdx = 0 then
-                                    if xS > 0 || yS > 0 then s <- s + 3
-                                    s <- s + (if log2 = 3 then (if scanIdx = 0 then 9 else 15) else 21)
-                                else
-                                    s <- s + (if log2 = 3 then 9 else 12)
-                                s
-                        let ctxInc = if cIdx = 0 then sigCtx else 27 + sigCtx
+                        let ctxInc =
+                            if tsContext && tsOrBypass then (if cIdx = 0 then 42 else 16 + 27)
+                            elif log2 = 2 then (if cIdx = 0 then int sigMap4.[(yP <<< 2) + xP] else 27 + int sigMap4.[(yP <<< 2) + xP])
+                            elif xS = 0 && yS = 0 && nn = 0 then (if cIdx = 0 then 0 else 27)
+                            else int sigPat.[patBase + (yP <<< 2) + xP] + sigAdd
                         if decodeBin (Ctx.SigCoeff + ctxInc) = 1 then
                             sigList.[nSig] <- nn
                             nSig <- nSig + 1

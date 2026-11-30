@@ -255,32 +255,36 @@ let private saoPlane (pic: Picture) (c: int) =
                     eoOff.[2] <- 0
                     eoOff.[3] <- int pic.SaoOffsets.[ob + 2]
                     eoOff.[4] <- int pic.SaoOffsets.[ob + 3]
+                    // Samples whose both neighbours lie inside the CTB need no availability test.
+                    let inline cell (nx: int) (ny: int) =
+                        if nx < 0 || ny < 0 || nx >= pw || ny >= ph then false
+                        else
+                            let ci = (if nx < x0 then 0 elif nx > x1 then 2 else 1)
+                            let cj = (if ny < y0 then 0 elif ny > y1 then 2 else 1)
+                            ok.[cj * 3 + ci]
+                    let inline sample (x: int) (y: int) (check: bool) =
+                        let ax = x - dx
+                        let ay = y - dy
+                        let bx = x + dx
+                        let by = y + dy
+                        if (not check || (cell ax ay && cell bx by)) && not (skip x y) then
+                            let row = y * pw
+                            let v = int src.[row + x]
+                            let a = int src.[ay * pw + ax]
+                            let b = int src.[by * pw + bx]
+                            let sa = if v > a then 1 elif v < a then -1 else 0
+                            let sb = if v > b then 1 elif v < b then -1 else 0
+                            let off = eoOff.[2 + sa + sb]
+                            if off <> 0 then plane.[row + x] <- uint16 (clip3 0 maxVal (v + off))
                     for y in y0 .. y1 do
-                        let row = y * pw
-                        let border = y = y0 || y = y1
-                        for x in x0 .. x1 do
-                            let ax = x - dx
-                            let ay = y - dy
-                            let bx = x + dx
-                            let by = y + dy
-                            let usable =
-                                if not border && x <> x0 && x <> x1 then true
-                                else
-                                    let inline cell (nx: int) (ny: int) =
-                                        if nx < 0 || ny < 0 || nx >= pw || ny >= ph then false
-                                        else
-                                            let ci = (if nx < x0 then 0 elif nx > x1 then 2 else 1)
-                                            let cj = (if ny < y0 then 0 elif ny > y1 then 2 else 1)
-                                            ok.[cj * 3 + ci]
-                                    cell ax ay && cell bx by
-                            if usable && not (skip x y) then
-                                let v = int src.[row + x]
-                                let a = int src.[ay * pw + ax]
-                                let b = int src.[by * pw + bx]
-                                let sa = if v > a then 1 elif v < a then -1 else 0
-                                let sb = if v > b then 1 elif v < b then -1 else 0
-                                let off = eoOff.[2 + sa + sb]
-                                if off <> 0 then plane.[row + x] <- uint16 (clip3 0 maxVal (v + off))
+                        if y = y0 || y = y1 then
+                            for x in x0 .. x1 do
+                                sample x y true
+                        else
+                            sample x0 y true
+                            for x in x0 + 1 .. x1 - 1 do
+                                sample x y false
+                            if x1 > x0 then sample x1 y true
 
 let sao (pic: Picture) =
     if pic.AnySao then

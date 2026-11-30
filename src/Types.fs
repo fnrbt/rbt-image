@@ -10,7 +10,7 @@ type ImageFormat =
     | Ico
     | Cur
     | WebP
-    /// HEIC / HEIF with HEVC images (iPhone photos). Probe works; pixel decoding is not implemented yet.
+    /// HEIC / HEIF with HEVC images (iPhone photos): single images and grids, intra (I slice) coding only.
     | Heic
     /// Recognised but not decoded by this library.
     | Avif

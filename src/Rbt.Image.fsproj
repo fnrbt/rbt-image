@@ -3,7 +3,7 @@
     <TargetFrameworks>netstandard2.0;net10.0</TargetFrameworks>
     <PackageId>Rbt.Image</PackageId>
     <RootNamespace>Rbt.Image</RootNamespace>
-    <Description>Memory-safe image decoding in F# (.NET and Fable): PNG/APNG, JPEG, GIF, BMP, ICO/CUR and WebP to BGRA pixels, plus HEIC container and HEVC parameter set parsing, with the codec building blocks (inflate, LZW, predictors, Huffman, colour conversion, resampling) as public modules.</Description>
+    <Description>Memory-safe image decoding in F# (.NET and Fable): PNG/APNG, JPEG, GIF, BMP, ICO/CUR and WebP to BGRA pixels, HEIC (HEVC intra decoding and HEIF assembly), with the codec building blocks (inflate, LZW, predictors, Huffman, colour conversion, resampling) as public modules.</Description>
     <Authors>Rbt</Authors>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <NoWarn>$(NoWarn);FS3370;FS1182</NoWarn>

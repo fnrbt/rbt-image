@@ -502,9 +502,9 @@ let decodePlanes (ctx: DecodeContext) (data: byte[]) (a: HeicInfo) : Planes =
             for i in 0 .. tileArr.Length - 1 do
                 place ctx i
         else
-            // Each worker accounts its allocations in its own context (same options, the remaining budget).
+            // Each worker accounts its allocations in its own context: same options, an equal share of the remaining budget.
             let remaining = max 0L (ctx.Limits.MaxAllocationBytes - ctx.Allocated)
-            let opts = { ctx.Options with Limits = { ctx.Limits with MaxAllocationBytes = remaining } }
+            let opts = { ctx.Options with Limits = { ctx.Limits with MaxAllocationBytes = remaining / int64 threads } }
             let mutable failure : exn = null
             let next = ref 0
             let worker () =

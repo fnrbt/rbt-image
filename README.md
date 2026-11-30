@@ -3,10 +3,9 @@
 Memory-safe image decoding in F#, for .NET and (through Fable) JavaScript. No native code, no P/Invoke.
 Targets `net10.0` and `netstandard2.0`; dependencies are FSharp.Core, the BCL, and System.Memory on netstandard2.0.
 
-Formats: PNG (with APNG), JPEG, GIF, BMP, ICO/CUR, WebP (lossy, lossless, alpha, animation).
-HEIC (iPhone photos) is recognised and probed (container, HEVC parameter sets, display size, alpha), but its pixels
-are not decoded yet: `Decode` reports `UnsupportedFormat ImageFormat.Heic`. AVIF and anything else is reported as
-`UnsupportedFormat`.
+Formats: PNG (with APNG), JPEG, GIF, BMP, ICO/CUR, WebP (lossy, lossless, alpha, animation), HEIC (iPhone photos:
+HEVC intra pictures, grids of tiles, clean aperture, rotation, mirroring, alpha). AVIF and anything else is reported as
+`UnsupportedFormat`. The HEIC output is identical to libheif 1.20 + libde265 (planes and 8-bit RGB), see `docs/heic-notes.md`.
 
 ## Use
 
@@ -31,6 +30,9 @@ match ImageDecoder.Decode(bytes, options) with
 - **Downscale on decode:** `MaxWidth`/`MaxHeight` bound the displayed size (aspect kept, never enlarged).
   JPEG scales in the DCT (1/2, 1/4, 1/8) first; an area-averaging resampler finishes.
 - **EXIF orientation** is applied (JPEG, WebP) unless `ApplyOrientation = false`; `ImageInfo.Width/Height` are display sizes.
+  HEIC: the `irot`/`imir` properties (mandatory display transformations of HEIF) are applied under the same switch, the clean
+  aperture (`clap`) always; the EXIF item of a HEIC file is never applied on top. A grid of tiles is decoded on up to 8 threads
+  on .NET (`Rbt.Image.Formats.Heic.maxThreads`, 1 = the calling thread); the pixels do not depend on it.
 - **Animation:** `Animate = true` decodes every frame (up to `Limits.MaxFrames`), with delays as stored.
 - **Limits:** `DecodeLimits` bounds the canvas pixel count, the total allocation of one decode and the frame count. There
   is no fixed size cap.
@@ -57,8 +59,14 @@ CCITT, JBIG2 and JPX filter implementations live in `rbt-pdf`; shared primitives
 | `Predictors.fs` | PNG filters per row and over a buffer (PDF predictors 10-15), TIFF predictor 2 |
 | `Rbsp.fs` | `RbspReader` (MSB-first bits, Exp-Golomb `ue`/`se`, `more_rbsp_data`), NAL unit splitting (length-prefixed and Annex B) and emulation prevention removal that records where bytes were removed |
 | `Formats/Hevc.fs` | HEVC hvcC, VPS, SPS (incl. VUI, scaling lists, range/SCC extension flags), PPS (tiles, range extension) and I slice segment header parsing into complete record types |
+| `Formats/HevcCabac.fs` | CABAC context layout, initial values (I slices), range / state tables, residual scan orders |
+| `Formats/HevcDsp.fs` | exact integer inverse DCT 4..32 (scalar butterfly twin and a `Vector<int>` path) and DST 4x4, scaling factor matrices |
+| `Formats/HevcPicture.fs` | the picture: uint16 planes, tile layout, per-block data (modes, QP, deblocking edges, SAO parameters) |
+| `Formats/HevcFilter.fs` | deblocking filter and sample adaptive offset (band and edge), whole picture after decoding |
+| `Formats/HevcSlice.fs` | slice data of I slices: CABAC, coding quadtree, intra prediction (35 modes, 4:0:0 to 4:4:4, 8 to 12 bit), residual coding, dequantisation, PCM, transquant bypass, transform skip, tiles, WPP, dependent slice segments, `decodePicture` |
 | `Formats/Heif.fs` | ISOBMFF/HEIF boxes: ftyp, meta (hdlr, pitm, iinf, iloc v0-2 with idat, iref, iprp/ipco/ipma) and the ispe, hvcC, irot, imir, clap, colr, pixi, auxC properties; item data as ranges; `grid` descriptors |
-| `Formats/Heic.fs` | primary item resolution (single, grid, iden), transforms, display size and EXIF-style orientation, alpha auxiliary item, coded image loading down to slice headers; `probe` |
+| `Formats/HeicPixels.fs` | native planes of a HEIC image, crop / rotate / mirror on planes, YCbCr to 8-bit RGB the way libheif does it (float32 and fixed-point paths, matrix and range from `colr nclx` or the VUI) |
+| `Formats/Heic.fs` | primary item resolution (single, grid, iden), transforms, display size and EXIF-style orientation, alpha auxiliary item, grid assembly (tiles on worker threads), `decode` and `probe` |
 | `Formats/Jpeg.fs` | JPEG files, raw DCT streams (`decodeStream`, PDF DCTDecode), and metadata-only `inspect` with stored dimensions, components, EXIF/ICC presence and Adobe/default colour transforms |
 
 The arithmetic decoder is an F# port of
@@ -114,15 +122,18 @@ All dotnet steps take a wrapper in `HEAVY` (for example `HEAVY="~/Dev/browser/to
 
 | Script | What it checks |
 |---|---|
-| `tools/conformance.sh` | every file of `tests/corpus` against the reference decoders (stb_image 2.30, libwebp 1.5.0, built from `tools/ref`); lossless pixel-exact, JPEG within 1; fast and portable paths |
+| `tools/conformance.sh` | every file of `tests/corpus` against the reference decoders (stb_image 2.30, libwebp 1.5.0, built from `tools/ref`); lossless pixel-exact, JPEG within 1, HEIC identical to libheif; fast and portable paths |
 | `tools/fable-gate.sh` | the library compiled by Fable, a corpus subset decoded under Node, identical to .NET |
 | `tools/ref/build-heic.sh` | libheif 1.20.2 + libde265 1.0.16 (HEVC decoder) + x265 4.1 from pinned sources, the HEIC reference and corpus generator (`tests/.cache/ref/heic`); built by `conformance.sh` when the corpus has HEIC files; never shipped |
 | `tools/fuzz.sh <n>` | mutation fuzzing per format: no crash, no hang, allocation within the budget |
 | `Rbt.Image.Tests regress` | the inputs the fuzzer found, kept under `tests/regressions` |
 | `Rbt.Image.Tests bench <dir>` | decode time per megapixel against the native reference |
 | `Rbt.Image.Tests icc-test` | Embedded deterministic profiles against independent LittleCMS sRGB samples, including LUT boundaries and malformed profile rejection |
+| `Rbt.Image.Tests heic-planes [--filter s \| <file>]` | HEIC native Y/Cb/Cr planes bit for bit against libheif's HEVC decoder (`refheic planes`) |
+| `Rbt.Image.Tests heic-rgb <file>` | one HEIC against libheif's RGBA, and its decode time |
+| `Rbt.Image.Tests heic-profile <file>...` | single-thread time split: slice data (parsing, transform, prediction), deblocking, SAO, colour conversion |
 | `Rbt.Image.Tests heic-info <file>` | dump a HEIC file: container, grid, transforms, VPS/SPS/PPS and slice headers (`--summary`: one line of HEVC features per file) |
-| `Rbt.Image.Tests heic-test` | HEIC container, NAL, bit reader and parameter set unit tests; damaged-file sweep; Probe against libheif for every corpus HEIC |
+| `Rbt.Image.Tests heic-test` | HEIC container, NAL, bit reader and parameter set unit tests; damaged-file sweep; Probe against libheif for every corpus HEIC; truncation, orientation, alpha, limits, thread independence |
 | `Rbt.Image.Tests resample-test` | Fractional coverage, sliced source memory, edge clamping, premultiplied alpha, whole-image reduction and unchanged-size identity |
 
 The corpus and its sources are described in `tests/corpus/README.md`.
