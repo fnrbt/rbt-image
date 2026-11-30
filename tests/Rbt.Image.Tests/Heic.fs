@@ -524,7 +524,7 @@ let private behaviour (repo: string) =
     let load n = File.ReadAllBytes(Path.Combine(dir, n))
     if Directory.Exists dir then
         // A truncated file gives a partial picture (decoded CTBs, the rest transparent) or a clean error, never an exception.
-        let full = load "nokia-C006.heic"
+        let full = load "gen-420-8bit-640x480.heic"
         for pct in [ 95; 80; 50; 20 ] do
             let cut = Array.sub full 0 (full.Length * pct / 100)
             match ImageDecoder.Decode cut with
@@ -556,8 +556,8 @@ let private behaviour (repo: string) =
          | Ok img -> check "MaxWidth/MaxHeight bound the size" (img.Frames.[0].Bitmap.Width <= 320 && img.Frames.[0].Bitmap.Height <= 320)
          | Error e -> check (sprintf "downscaled decode: %A" e) false)
         // The allocation budget is honoured (also by the tile workers of a grid).
-        let grid = load "nokia-C022.heic"
-        (match ImageDecoder.Decode(grid, { DecodeOptions.Default with Limits = { DecodeLimits.Default with MaxAllocationBytes = 4_000_000L } }) with
+        let grid = load "gen-grid-3x2-180x90.heic"
+        (match ImageDecoder.Decode(grid, { DecodeOptions.Default with Limits = { DecodeLimits.Default with MaxAllocationBytes = 100_000L } }) with
          | Error(LimitExceeded _) -> ()
          | r -> check (sprintf "allocation limit on a grid: %A" (r |> Result.map (fun i -> i.IsPartial))) false)
         // The thread count does not change the result.

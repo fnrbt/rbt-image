@@ -177,6 +177,40 @@ def clap(wn, hn, hon, von, hod=1, vod=1):
     return box('clap', struct.pack('>IIIIiIiI', wn, 1, hn, 1, hon, hod, von, vod))
 
 
+def add_exif(d, orientation=1):
+    """Add an Exif item (cdsc reference to the primary item) whose data sits after the end of the file."""
+    pid = primary_id(d)
+    tiff = b'MM\x00*' + struct.pack('>I', 8) + struct.pack('>H', 1) + struct.pack('>HHIHH', 0x0112, 3, 1, orientation, 0) + bytes(4)
+    payload = struct.pack('>I', 0) + tiff                    # exif_tiff_header_offset, then the TIFF header
+    old_len = len(d)
+    def fb(typ, ver, flags, body): return box(typ, bytes([ver]) + flags.to_bytes(3, 'big') + body)
+    def mutate(kids):
+        ids = []
+        res = []
+        for t, k in kids:
+            if t == 'iinf':
+                ids = [struct.unpack('>H', x[12:14])[0] for x in (k[a:a + sz] for _, a, _, sz in boxes(k, 14, len(k)))]
+                new_id = max(ids) + 1
+                infe = fb('infe', 2, 0, struct.pack('>HH', new_id, 0) + b'Exif\0')
+                k = box('iinf', k[8:12] + struct.pack('>H', len(ids) + 1) + k[14:] + infe)
+            res.append((t, k))
+        new_id = max(ids) + 1
+        cdsc = box('cdsc', struct.pack('>HHH', new_id, 1, pid))
+        out_kids, done = [], False
+        for t, k in res:
+            if t == 'iref':
+                k = box('iref', k[8:] + cdsc); done = True
+            if t == 'iloc':
+                assert k[12] == 0x44 and k[13] == 0x40, 'iloc layout (4 byte offsets, lengths and base offsets)'
+                cnt = struct.unpack('>H', k[14:16])[0]
+                ent = struct.pack('>HHIH', new_id, 0, old_len, 1) + struct.pack('>II', 0, len(payload))   # the base offset is shifted with the others
+                k = box('iloc', k[8:14] + struct.pack('>H', cnt + 1) + k[16:] + ent)
+            out_kids.append((t, k))
+        if not done: out_kids.append(('iref', fb('iref', 0, 0, cdsc)))
+        return out_kids
+    return edit_meta(d, mutate) + payload
+
+
 def tile_parts(path):
     """(ispe payload, hvcC box, item data) of a single-image file written by heif-enc."""
     d = open(path, 'rb').read()
@@ -276,3 +310,7 @@ if __name__ == '__main__':
     rewrite('gen-420-8bit-130x66.heic', 'gen-irot270-imir1.heic', [irot(3), imir(1)])
     rewrite('gen-420-8bit-130x66.heic', 'gen-imir0.heic', [imir(0)])
     rewrite('gen-420-8bit-130x66.heic', 'gen-clap-irot180.heic', [clap(100, 50, -6, 4), irot(2)])
+    # an Exif item (orientation 1) for the primary item, next to no thumbnail
+    d = open(os.path.join(out, 'gen-420-8bit-130x66.heic'), 'rb').read()
+    open(os.path.join(out, 'gen-420-8bit-exif.heic'), 'wb').write(add_exif(d))
+    print('gen-420-8bit-exif.heic')

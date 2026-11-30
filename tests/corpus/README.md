@@ -9,7 +9,6 @@
 | jpeg/exif | EXIF orientation examples, https://github.com/recurser/exif-orientation-examples | MIT |
 | jpeg/libjpeg | libjpeg-turbo testimages and IJG libjpeg 9f test images | IJG licence |
 | jpeg/generated | tools/corpus/gen-jpeg.sh: IJG cjpeg/jpegtran 9f and tools/corpus/cmykjpeg.c | derived from the images above |
-| heic/nokia-* | Nokia HEIF conformance file candidates, https://github.com/nokiatech/heif_conformance (conformance_files/), a selection | the repository has no licence file; Nokia publishes the files for conformance testing and says they are generated with its open HEIF source. Redistribution terms are unconfirmed |
 | heic/gen-* | tools/corpus/gen-heic.py: synthetic pictures (gradients, discs, stripes, seeded noise) encoded with libheif 1.20.2 / x265 4.1 (tools/ref/build-heic.sh), container variants (irot, imir, clap, grid) made by rewriting the boxes | ours; no third-party image content |
 | real | tools/corpus/fetch-real.sh from tools/corpus/real-urls.txt (Wikimedia Commons, gstatic WebP gallery, site favicons, YouTube thumbnails) | per source |
 
