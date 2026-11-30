@@ -525,3 +525,80 @@ let test (repo: string) : int =
     else
         printfn "heic-test: %d failure(s)" failures.Value
         1
+
+/// Decode every corpus HEIC (or those matching `filter`, or one file) to native planes and compare them bit for bit
+/// with what libheif's HEVC decoder (libde265) produced (`refheic planes`).
+let planesTest (repo: string) (filter: string option) (explicitFile: string option) : int =
+    let corpus = Path.Combine(repo, "tests", "corpus")
+    let refheic = Path.Combine(repo, "tests", ".cache", "ref", "heic", "refheic")
+    let scratch = Path.Combine(Path.GetTempPath(), "rbt-heic-planes-" + string (Diagnostics.Process.GetCurrentProcess().Id))
+    Directory.CreateDirectory scratch |> ignore
+    let files =
+        match explicitFile with
+        | Some f -> [| f |]
+        | None ->
+            Directory.EnumerateFiles(Path.Combine(corpus, "heic"), "*.heic")
+            |> Seq.filter (fun p -> match filter with Some f -> p.Contains f | None -> true)
+            |> Seq.sort |> Seq.toArray
+    let mutable exact = 0
+    let mutable bad = 0
+    let mutable skipped = 0
+    for f in files do
+        let name = Path.GetFileName f
+        let outp = Path.Combine(scratch, name + ".plns")
+        let psi = Diagnostics.ProcessStartInfo(refheic, sprintf "planes \"%s\" \"%s\"" f outp)
+        psi.RedirectStandardError <- true
+        psi.RedirectStandardOutput <- true
+        use p = Diagnostics.Process.Start psi
+        let err = p.StandardError.ReadToEnd()
+        p.WaitForExit()
+        if p.ExitCode <> 0 || not (File.Exists outp) then
+            skipped <- skipped + 1
+            printfn "SKIP  %s: libheif cannot decode (%s)" name (err.Trim())
+        else
+            let d = File.ReadAllBytes outp
+            File.Delete outp
+            let u32 o = int (BitConverter.ToUInt32(d, o))
+            let rw, rh, rchroma, rbd = u32 4, u32 8, u32 12, u32 16
+            let bytes = File.ReadAllBytes f
+            let sw = Diagnostics.Stopwatch.StartNew()
+            let r = Codec.run (fun () -> let ctx = DecodeContext() in Heic.decodePlanes ctx bytes (Heic.analyze bytes))
+            let ms = sw.Elapsed.TotalMilliseconds
+            match r with
+            | Error e ->
+                bad <- bad + 1
+                printfn "FAIL  %s: decode error %A" name e
+            | Ok pl ->
+                let problems = ResizeArray<string>()
+                if pl.Width <> rw || pl.Height <> rh then problems.Add(sprintf "size %dx%d, libheif %dx%d" pl.Width pl.Height rw rh)
+                if pl.ChromaFormat <> rchroma then problems.Add(sprintf "chroma %d, libheif %d" pl.ChromaFormat rchroma)
+                if pl.BitDepthY <> rbd then problems.Add(sprintf "bit depth %d, libheif %d" pl.BitDepthY rbd)
+                if problems.Count = 0 then
+                    let mutable off = 20
+                    let planes = [ "Y", pl.Y; "Cb", pl.Cb; "Cr", pl.Cr ]
+                    for (pn, arr) in planes |> List.take (if rchroma = 0 then 1 else 3) do
+                        let w, h = u32 off, u32 (off + 4)
+                        off <- off + 8
+                        if w * h <> arr.Length then problems.Add(sprintf "%s plane %dx%d, ours %d samples" pn w h arr.Length)
+                        else
+                            let mutable diff = 0
+                            let mutable first = -1
+                            let mutable maxd = 0
+                            for i in 0 .. arr.Length - 1 do
+                                let v = int (BitConverter.ToUInt16(d, off + 2 * i))
+                                if v <> int arr.[i] then
+                                    diff <- diff + 1
+                                    maxd <- max maxd (abs (v - int arr.[i]))
+                                    if first < 0 then first <- i
+                            if diff > 0 then
+                                problems.Add(sprintf "%s: %d of %d samples differ (max %d), first at (%d,%d): ours %d, libheif %d" pn diff arr.Length maxd (first % w) (first / w) arr.[first] (BitConverter.ToUInt16(d, off + 2 * first)))
+                        off <- off + 2 * w * h
+                if problems.Count = 0 then
+                    exact <- exact + 1
+                    printfn "EXACT %s %dx%d chroma=%d %d-bit %.1f ms%s" name pl.Width pl.Height pl.ChromaFormat pl.BitDepthY ms (if pl.Partial then " (partial)" else "")
+                else
+                    bad <- bad + 1
+                    printfn "FAIL  %s: %s" name (String.Join("; ", problems))
+    (try Directory.Delete(scratch, true) with _ -> ())
+    printfn "heic-planes: %d exact, %d different, %d not decodable by libheif" exact bad skipped
+    if bad = 0 then 0 else 1

@@ -35,6 +35,11 @@
     <Compile Include="Formats/WebP.fs" />
     <Compile Include="Formats/Ico.fs" />
     <Compile Include="Formats/Hevc.fs" />
+    <Compile Include="Formats/HevcCabac.fs" />
+    <Compile Include="Formats/HevcDsp.fs" />
+    <Compile Include="Formats/HevcPicture.fs" />
+    <Compile Include="Formats/HevcFilter.fs" />
+    <Compile Include="Formats/HevcSlice.fs" />
     <Compile Include="Formats/Heif.fs" />
     <Compile Include="Formats/Heic.fs" />
     <Compile Include="ImageDecoder.fs" />

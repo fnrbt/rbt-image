@@ -365,16 +365,153 @@ let probe (data: byte[]) : ImageInfo =
     { Format = ImageFormat.Heic; Width = a.DisplayWidth; Height = a.DisplayHeight; FrameCount = 1
       HasAlpha = a.AlphaItem.IsSome; Orientation = a.Orientation }
 
-/// Check the file's syntax down to the slice headers, then report that the HEVC pixel decoder
-/// is not implemented (UnsupportedFormat Heic). Damaged files fail with their own error first.
+// ---------------------------------------------------------------------------------
+// Decoding to native planes.
+
+/// A decoded image in its native sample format (after the conformance window and grid assembly, before any
+/// colour conversion or transformative property).
+type Planes =
+    { Width: int
+      Height: int
+      /// 0 monochrome, 1 4:2:0, 2 4:2:2, 3 4:4:4.
+      ChromaFormat: int
+      BitDepthY: int
+      BitDepthC: int
+      Y: uint16[]
+      Cb: uint16[]
+      Cr: uint16[]
+      ChromaWidth: int
+      ChromaHeight: int
+      /// Luma-resolution map, 1 where samples were decoded; null when the whole image was.
+      Coverage: byte[]
+      Partial: bool }
+
+let private subW (chroma: int) = if chroma = 1 || chroma = 2 then 2 else 1
+let private subH (chroma: int) = if chroma = 1 then 2 else 1
+
+let private decodeCoded (ctx: DecodeContext) (ci: CodedImage) : HevcPicture.Picture * bool =
+    let ppsOf id = ci.ParameterSets.Pps.[id]
+    let vcl = ci.Nals |> List.filter (fun n -> n.LayerId = 0 && Nal.isSlice n.Type)
+    let slices = List.zip vcl ci.Slices
+    HevcSlice.decodePicture ctx ci.Sps ppsOf ci.Data.Data slices
+
+/// The decoded picture cropped to its conformance window.
+let private cropPicture (ctx: DecodeContext) (pic: HevcPicture.Picture) (partial: bool) : Planes =
+    let sps = pic.Sps
+    let l, r, t, b = sps.CropLuma
+    let w = pic.Width - l - r
+    let h = pic.Height - t - b
+    if w <= 0 || h <= 0 then invalid "hevc: conformance window leaves no picture"
+    let chroma = if pic.ChromaType = 0 then 0 else sps.ChromaFormatIdc
+    let cut (src: uint16[]) (srcW: int) (x0: int) (y0: int) (cw: int) (ch: int) : uint16[] =
+        if x0 = 0 && y0 = 0 && cw = srcW && src.Length = cw * ch then src
+        else
+            let dst = ctx.Alloc<uint16>(int64 cw * int64 ch, 2)
+            for y in 0 .. ch - 1 do
+                Array.blit src ((y0 + y) * srcW + x0) dst (y * cw) cw
+            dst
+    let y = cut pic.PlaneY pic.Width l t w h
+    let sw = subW chroma
+    let sh = subH chroma
+    let cwid = if chroma = 0 then 0 else w / sw
+    let chei = if chroma = 0 then 0 else h / sh
+    let cb = if chroma = 0 then [||] else cut pic.PlaneCb pic.ChromaWidth (l / sw) (t / sh) cwid chei
+    let cr = if chroma = 0 then [||] else cut pic.PlaneCr pic.ChromaWidth (l / sw) (t / sh) cwid chei
+    let coverage =
+        if not partial then null
+        else
+            let m = ctx.AllocBytes(int64 w * int64 h)
+            let ctb = sps.CtbSize
+            let ctbW = pic.Layout.CtbW
+            for yy in 0 .. h - 1 do
+                for xx in 0 .. w - 1 do
+                    let cx = (xx + l) / ctb
+                    let cy = (yy + t) / ctb
+                    if pic.CtbDecoded.[cy * ctbW + cx] <> 0uy then m.[yy * w + xx] <- 1uy
+            m
+    { Width = w; Height = h; ChromaFormat = chroma; BitDepthY = sps.BitDepthLuma; BitDepthC = sps.BitDepthChroma
+      Y = y; Cb = cb; Cr = cr; ChromaWidth = cwid; ChromaHeight = chei; Coverage = coverage; Partial = partial }
+
+let private decodeItem (ctx: DecodeContext) (data: byte[]) (h: Heif.Heif) (itemId: int) : Planes =
+    let ci = loadCodedImage ctx data h itemId
+    let before = ctx.Allocated
+    let pic, partial = decodeCoded ctx ci
+    let planes = cropPicture ctx pic partial
+    // The picture's working buffers are no longer referenced; the planes it hands over stay accounted.
+    let retained =
+        (int64 planes.Y.Length + int64 planes.Cb.Length + int64 planes.Cr.Length) * 2L
+        + (if isNull planes.Coverage then 0L else int64 planes.Coverage.Length)
+    ctx.Release(max 0L (ctx.Allocated - before - retained))
+    planes
+
+/// Decode the primary item (a coded image or a grid) to native planes, before transformations.
+let decodePlanes (ctx: DecodeContext) (data: byte[]) (a: HeicInfo) : Planes =
+    match a.Kind with
+    | Single id -> decodeItem ctx data a.File id
+    | TiledGrid(grid, tiles) ->
+        let w = grid.OutputWidth
+        let hh = grid.OutputHeight
+        ctx.CheckDimensions(w, hh)
+        let mutable canvas : Planes option = None
+        let mutable index = 0
+        let mutable anyPartial = false
+        for t in tiles do
+            let tp = decodeItem ctx data a.File t
+            let cv =
+                match canvas with
+                | Some c -> c
+                | None ->
+                    let sw = subW tp.ChromaFormat
+                    let sh = subH tp.ChromaFormat
+                    let cwid = if tp.ChromaFormat = 0 then 0 else (w + sw - 1) / sw
+                    let chei = if tp.ChromaFormat = 0 then 0 else (hh + sh - 1) / sh
+                    let c =
+                        { Width = w; Height = hh; ChromaFormat = tp.ChromaFormat; BitDepthY = tp.BitDepthY; BitDepthC = tp.BitDepthC
+                          Y = ctx.Alloc<uint16>(int64 w * int64 hh, 2)
+                          Cb = (if tp.ChromaFormat = 0 then [||] else ctx.Alloc<uint16>(int64 cwid * int64 chei, 2))
+                          Cr = (if tp.ChromaFormat = 0 then [||] else ctx.Alloc<uint16>(int64 cwid * int64 chei, 2))
+                          ChromaWidth = cwid; ChromaHeight = chei; Coverage = null; Partial = false }
+                    canvas <- Some c
+                    c
+            if tp.ChromaFormat <> cv.ChromaFormat || tp.BitDepthY <> cv.BitDepthY || tp.BitDepthC <> cv.BitDepthC then
+                invalid "heic: the tiles of a grid differ in format"
+            let col = index % grid.Columns
+            let row = index / grid.Columns
+            let x0 = col * tp.Width
+            let y0 = row * tp.Height
+            let copy (src: uint16[]) (srcW: int) (srcH: int) (dst: uint16[]) (dstW: int) (dstH: int) (dx: int) (dy: int) =
+                let cw = min srcW (dstW - dx)
+                let ch = min srcH (dstH - dy)
+                if cw > 0 && ch > 0 then
+                    for y in 0 .. ch - 1 do
+                        Array.blit src (y * srcW) dst ((dy + y) * dstW + dx) cw
+            copy tp.Y tp.Width tp.Height cv.Y cv.Width cv.Height x0 y0
+            if tp.ChromaFormat <> 0 then
+                let sw = subW tp.ChromaFormat
+                let sh = subH tp.ChromaFormat
+                copy tp.Cb tp.ChromaWidth tp.ChromaHeight cv.Cb cv.ChromaWidth cv.ChromaHeight (x0 / sw) (y0 / sh)
+                copy tp.Cr tp.ChromaWidth tp.ChromaHeight cv.Cr cv.ChromaWidth cv.ChromaHeight (x0 / sw) (y0 / sh)
+            if tp.Partial then
+                anyPartial <- true
+                if isNull cv.Coverage then
+                    let m = ctx.AllocBytes(int64 w * int64 hh)
+                    Array.fill m 0 m.Length 1uy
+                    canvas <- Some { cv with Coverage = m; Partial = true }
+                let cov = canvas.Value.Coverage
+                for y in 0 .. tp.Height - 1 do
+                    for x in 0 .. tp.Width - 1 do
+                        let gx = x0 + x
+                        let gy = y0 + y
+                        if gx < w && gy < hh then cov.[gy * w + gx] <- tp.Coverage.[y * tp.Width + x]
+            index <- index + 1
+        match canvas with
+        | Some c -> { c with Partial = anyPartial }
+        | None -> invalid "heic: grid without tiles"
+    | OtherKind t -> unsupported (sprintf "heic: primary item of type '%s'" t)
+
+/// Placeholder until colour conversion exists.
 let decode (data: byte[]) (ctx: DecodeContext) : RawImage =
     let a = analyze data
     ctx.CheckDimensions(a.CodedWidth, a.CodedHeight)
-    match a.Kind with
-    | Single id -> loadCodedImage ctx data a.File id |> ignore
-    | TiledGrid(_, tiles) ->
-        // Every tile's data is read, as a decoder will.
-        for t in tiles do
-            loadCodedImage ctx data a.File t |> ignore
-    | OtherKind t -> unsupported (sprintf "heic: primary item of type '%s'" t)
+    decodePlanes ctx data a |> ignore
     fail (UnsupportedFormat ImageFormat.Heic)

@@ -22,6 +22,7 @@ let private usage () =
     eprintfn "  icc-test                                    ICC transforms against LittleCMS reference samples"
     eprintfn "  heic-info <file>... [--summary]             dump HEIC container, HEVC parameter sets and slice headers"
     eprintfn "  heic-test                                   HEIC container and parameter set tests; Probe against libheif"
+    eprintfn "  heic-planes [--filter s | <file>]           decode HEIC files to native planes and compare bit for bit with libheif's HEVC decoder"
     eprintfn "  resample-test                               focused area-filter tests"
     2
 
@@ -49,6 +50,9 @@ let main argv =
             0
         else files |> List.map Heic.info |> List.fold max 0
     | "heic-test" :: _ -> Heic.test (repoRoot ())
+    | "heic-planes" :: rest ->
+        let file = rest |> List.tryFind (fun a -> not (a.StartsWith "--") && File.Exists a)
+        Heic.planesTest (repoRoot ()) (value "--filter") file
     | "bench" :: rest ->
         let dirs = rest |> List.filter (fun a -> not (a.StartsWith "--"))
         Bench.run (repoRoot ()) dirs (flag "--scalar-too")
