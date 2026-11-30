@@ -23,6 +23,7 @@ let private usage () =
     eprintfn "  heic-info <file>... [--summary]             dump HEIC container, HEVC parameter sets and slice headers"
     eprintfn "  heic-test                                   HEIC container and parameter set tests; Probe against libheif"
     eprintfn "  heic-planes [--filter s | <file>]           decode HEIC files to native planes and compare bit for bit with libheif's HEVC decoder"
+    eprintfn "  heic-rgb <file>                             decode one HEIC with the library, compare with libheif's RGBA, time it"
     eprintfn "  resample-test                               focused area-filter tests"
     2
 
@@ -50,6 +51,7 @@ let main argv =
             0
         else files |> List.map Heic.info |> List.fold max 0
     | "heic-test" :: _ -> Heic.test (repoRoot ())
+    | "heic-rgb" :: file :: _ -> Heic.rgbTest (repoRoot ()) file
     | "heic-planes" :: rest ->
         let file = rest |> List.tryFind (fun a -> not (a.StartsWith "--") && File.Exists a)
         Heic.planesTest (repoRoot ()) (value "--filter") file

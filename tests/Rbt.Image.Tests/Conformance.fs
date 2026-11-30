@@ -31,9 +31,9 @@ type Rule =
     /// JPEG, damaged files: identical to libjpeg-turbo; stb_image (whose recovery differs) is
     /// only reported.
     | JpegLjt
-    /// HEIC against libheif (refheic): while the HEVC decoder does not exist the file only has to
-    /// fail with UnsupportedFormat Heic (or a damage error where libheif fails too); once it decodes,
-    /// every channel within 2 of libheif (the tolerance is for phase 3 to settle).
+    /// HEIC against libheif (refheic): decoded with the HEIF transformations applied, every channel identical to
+    /// libheif's 8-bit RGBA (the colour conversion reproduces libheif's float32 and fixed-point arithmetic), or a
+    /// failure where libheif fails too.
     | HeicRef
     /// Only robustness: no InternalError; the outcome is reported.
     | NoCrash
@@ -116,6 +116,10 @@ let diff (a: uint32[]) (b: uint32[]) =
 let options = { DecodeOptions.Default with Animate = true; ApplyOrientation = false; Premultiply = false }
 
 let private decodeFile (path: string) = ImageDecoder.Decode(File.ReadAllBytes path, options)
+
+/// HEIC: irot and imir are display transformations, libheif's output has them applied.
+let private decodeOriented (path: string) =
+    ImageDecoder.Decode(File.ReadAllBytes path, { options with ApplyOrientation = true })
 
 let private compareFrames (tol: int) (img: DecodedImage) (refImg: Rimg.RefImage) (checkFrames: bool) : Outcome * string =
     let f0 = img.Frames.[0].Bitmap
@@ -207,7 +211,7 @@ let checkFile (corpus: string) (cache: string) (overrides: Map<string, Rule * st
     if rule = Skip then { Rel = rel; Outcome = Info; Detail = "skip" }
     else
     let sw = Diagnostics.Stopwatch.StartNew()
-    let decoded = decodeFile path
+    let decoded = if rule = HeicRef then decodeOriented path else decodeFile path
     let ms = sw.Elapsed.TotalMilliseconds
     match decoded with
     | Error (InternalError msg) -> result Fail ("INTERNAL ERROR: " + msg)
@@ -226,14 +230,12 @@ let checkFile (corpus: string) (cache: string) (overrides: Map<string, Rule * st
         let rp = Rimg.refPath cache rel
         let ep = Rimg.errPath cache rel
         match decoded with
-        | Error(UnsupportedFormat ImageFormat.Heic) ->
-            result Info (if File.Exists rp then "HEVC pixel decoder not implemented yet" else "HEVC pixel decoder not implemented yet; libheif fails too")
         | Error e when File.Exists ep -> result Pass (sprintf "both fail: %A / reference: %s" e ((File.ReadAllText ep).Trim()))
         | Error e when File.Exists rp -> result Fail (sprintf "decode failed (%A); libheif decodes it" e)
         | Error e -> result Fail (sprintf "%A; no reference output (run tools/conformance.sh; HEIC needs tools/ref/build-heic.sh)" e)
         | Ok img ->
             if File.Exists rp then
-                let o, d = compareFrames 2 img (Rimg.read rp) false
+                let o, d = compareFrames 0 img (Rimg.read rp) false
                 result o (d + sprintf " %.1fms" ms)
             else result Info (sprintf "decoded %dx%d where libheif fails" img.Frames.[0].Bitmap.Width img.Frames.[0].Bitmap.Height)
     | GifSuite -> let o, d = gifSuite corpus cache rel decoded in result o d

@@ -41,6 +41,7 @@
     <Compile Include="Formats/HevcFilter.fs" />
     <Compile Include="Formats/HevcSlice.fs" />
     <Compile Include="Formats/Heif.fs" />
+    <Compile Include="Formats/HeicPixels.fs" />
     <Compile Include="Formats/Heic.fs" />
     <Compile Include="ImageDecoder.fs" />
   </ItemGroup>

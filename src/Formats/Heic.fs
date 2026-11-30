@@ -368,26 +368,7 @@ let probe (data: byte[]) : ImageInfo =
 // ---------------------------------------------------------------------------------
 // Decoding to native planes.
 
-/// A decoded image in its native sample format (after the conformance window and grid assembly, before any
-/// colour conversion or transformative property).
-type Planes =
-    { Width: int
-      Height: int
-      /// 0 monochrome, 1 4:2:0, 2 4:2:2, 3 4:4:4.
-      ChromaFormat: int
-      BitDepthY: int
-      BitDepthC: int
-      Y: uint16[]
-      Cb: uint16[]
-      Cr: uint16[]
-      ChromaWidth: int
-      ChromaHeight: int
-      /// Luma-resolution map, 1 where samples were decoded; null when the whole image was.
-      Coverage: byte[]
-      Partial: bool }
-
-let private subW (chroma: int) = if chroma = 1 || chroma = 2 then 2 else 1
-let private subH (chroma: int) = if chroma = 1 then 2 else 1
+open HeicPixels
 
 let private decodeCoded (ctx: DecodeContext) (ci: CodedImage) : HevcPicture.Picture * bool =
     let ppsOf id = ci.ParameterSets.Pps.[id]
@@ -430,7 +411,7 @@ let private cropPicture (ctx: DecodeContext) (pic: HevcPicture.Picture) (partial
                     if pic.CtbDecoded.[cy * ctbW + cx] <> 0uy then m.[yy * w + xx] <- 1uy
             m
     { Width = w; Height = h; ChromaFormat = chroma; BitDepthY = sps.BitDepthLuma; BitDepthC = sps.BitDepthChroma
-      Y = y; Cb = cb; Cr = cr; ChromaWidth = cwid; ChromaHeight = chei; Coverage = coverage; Partial = partial }
+      Y = y; Cb = cb; Cr = cr; ChromaWidth = cwid; ChromaHeight = chei; Alpha = null; Coverage = coverage; Partial = partial }
 
 let private decodeItem (ctx: DecodeContext) (data: byte[]) (h: Heif.Heif) (itemId: int) : Planes =
     let ci = loadCodedImage ctx data h itemId
@@ -470,7 +451,7 @@ let decodePlanes (ctx: DecodeContext) (data: byte[]) (a: HeicInfo) : Planes =
                           Y = ctx.Alloc<uint16>(int64 w * int64 hh, 2)
                           Cb = (if tp.ChromaFormat = 0 then [||] else ctx.Alloc<uint16>(int64 cwid * int64 chei, 2))
                           Cr = (if tp.ChromaFormat = 0 then [||] else ctx.Alloc<uint16>(int64 cwid * int64 chei, 2))
-                          ChromaWidth = cwid; ChromaHeight = chei; Coverage = null; Partial = false }
+                          ChromaWidth = cwid; ChromaHeight = chei; Alpha = null; Coverage = null; Partial = false }
                     canvas <- Some c
                     c
             if tp.ChromaFormat <> cv.ChromaFormat || tp.BitDepthY <> cv.BitDepthY || tp.BitDepthC <> cv.BitDepthC then
@@ -509,9 +490,57 @@ let decodePlanes (ctx: DecodeContext) (data: byte[]) (a: HeicInfo) : Planes =
         | None -> invalid "heic: grid without tiles"
     | OtherKind t -> unsupported (sprintf "heic: primary item of type '%s'" t)
 
-/// Placeholder until colour conversion exists.
+/// The matrix and range libheif converts with: the colr nclx box, else the SPS VUI, else BT.601 limited range.
+let private colourOf (a: HeicInfo) : ColourSpec =
+    match a.Colour |> List.tryPick (fun c -> match c with Heif.Nclx(_, _, m, f) -> Some(m, f) | _ -> None) with
+    | Some(m, f) -> { Matrix = m; FullRange = f }
+    | None ->
+        match a.Sps with
+        | Some s ->
+            match s.Vui with
+            | Some v -> { Matrix = v.MatrixCoefficients; FullRange = v.VideoFullRange }
+            | None -> defaultColour
+        | None -> defaultColour
+
+/// The alpha plane as 8-bit values at the size of the image, from the auxiliary alpha item.
+let private decodeAlpha (ctx: DecodeContext) (data: byte[]) (a: HeicInfo) (alphaId: int) (width: int) (height: int) : uint16[] =
+    let ap = decodeItem ctx data a.File alphaId
+    let shift = ap.BitDepthY - 8
+    let out = ctx.Alloc<uint16>(int64 width * int64 height, 2)
+    for y in 0 .. height - 1 do
+        let sy = if ap.Height = height then y else int (int64 y * int64 ap.Height / int64 height)
+        for x in 0 .. width - 1 do
+            let sx = if ap.Width = width then x else int (int64 x * int64 ap.Width / int64 width)
+            out.[y * width + x] <- uint16 (int ap.Y.[sy * ap.Width + sx] >>> shift)
+    out
+
+/// Decode the primary item to straight-alpha pixels. Clean apertures are always applied; rotation and mirroring
+/// are applied unless DecodeOptions.ApplyOrientation is false (they are mandatory display transformations of HEIF,
+/// not a hint like EXIF orientation, which a HEIC file's EXIF item must not add to).
 let decode (data: byte[]) (ctx: DecodeContext) : RawImage =
     let a = analyze data
     ctx.CheckDimensions(a.CodedWidth, a.CodedHeight)
-    decodePlanes ctx data a |> ignore
-    fail (UnsupportedFormat ImageFormat.Heic)
+    let mutable p = decodePlanes ctx data a
+    match a.AlphaItem with
+    | Some id when (Heif.item a.File id).Type = "hvc1" ->
+        p <- { p with Alpha = decodeAlpha ctx data a id p.Width p.Height }
+    | _ -> ()
+    // libheif applies clap, irot and imir to the decoded planes, in the order of the property association, and
+    // converts the result to RGB: the same here, so that the chroma phase of cropped and turned images agrees.
+    // With ApplyOrientation = false the rotations and mirrors are left out (clean apertures are still applied).
+    let turn = ctx.Options.ApplyOrientation
+    for t in a.Transforms do
+        match t with
+        | Crop(x, y, w, h) -> p <- crop ctx p x y w h
+        | Rotate q when turn -> p <- rotateMirror ctx p q false false
+        | Mirror 0 when turn -> p <- rotateMirror ctx p 0 true false
+        | Mirror _ when turn -> p <- rotateMirror ctx p 0 false true
+        | _ -> ()
+    let pixels = toArgb ctx p (colourOf a)
+    if a.AlphaPremultiplied && not (isNull p.Alpha) then PixelBuffer.unpremultiply pixels
+    { Width = p.Width; Height = p.Height
+      Frames = [ { Pixels = pixels; DelayMs = 0 } ]
+      LoopCount = 1
+      Orientation = 1
+      Partial = p.Partial
+      HasAlpha = not (isNull p.Alpha) || p.Partial }

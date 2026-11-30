@@ -602,3 +602,49 @@ let planesTest (repo: string) (filter: string option) (explicitFile: string opti
     (try Directory.Delete(scratch, true) with _ -> ())
     printfn "heic-planes: %d exact, %d different, %d not decodable by libheif" exact bad skipped
     if bad = 0 then 0 else 1
+
+/// Decode one HEIC file with this library (transformations applied) and compare the RGBA with libheif's (`refheic decode`),
+/// then time the decode.
+let rgbTest (repo: string) (file: string) : int =
+    let refheic = Path.Combine(repo, "tests", ".cache", "ref", "heic", "refheic")
+    let outp = Path.Combine(Path.GetTempPath(), "rbt-heic-rgb-" + string (Diagnostics.Process.GetCurrentProcess().Id) + ".rimg")
+    let psi = Diagnostics.ProcessStartInfo(refheic, sprintf "decode \"%s\" \"%s\"" file outp)
+    psi.RedirectStandardError <- true
+    use p = Diagnostics.Process.Start psi
+    let err = p.StandardError.ReadToEnd()
+    p.WaitForExit()
+    if p.ExitCode <> 0 then
+        printfn "libheif cannot decode %s: %s" file (err.Trim())
+        2
+    else
+        let refImg = Rimg.read outp
+        File.Delete outp
+        let bytes = File.ReadAllBytes file
+        match ImageDecoder.Decode(bytes, { DecodeOptions.Default with Premultiply = false }) with
+        | Error e ->
+            printfn "FAIL %s: %A" file e
+            1
+        | Ok img ->
+            let b = img.Frames.[0].Bitmap
+            let rp = snd refImg.Frames.Head
+            if b.Width <> refImg.Width || b.Height <> refImg.Height then
+                printfn "FAIL size %dx%d, libheif %dx%d" b.Width b.Height refImg.Width refImg.Height
+                1
+            else
+                let mutable bad = 0
+                let mutable maxd = 0
+                for i in 0 .. rp.Length - 1 do
+                    if rp.[i] <> b.Pixels.[i] then
+                        bad <- bad + 1
+                        for s in [ 0; 8; 16; 24 ] do
+                            maxd <- max maxd (abs (int ((rp.[i] >>> s) &&& 0xFFu) - int ((b.Pixels.[i] >>> s) &&& 0xFFu)))
+                // time
+                let times = ResizeArray<float>()
+                for _ in 1 .. 7 do
+                    let sw = Diagnostics.Stopwatch.StartNew()
+                    ImageDecoder.Decode(bytes, DecodeOptions.Default) |> ignore
+                    times.Add sw.Elapsed.TotalMilliseconds
+                times.Sort()
+                printfn "%s %dx%d: %d of %d pixels differ from libheif (max channel difference %d); decode %.0f ms (best %.0f, first %.0f)"
+                    (Path.GetFileName file) b.Width b.Height bad rp.Length maxd times.[times.Count / 2] times.[0] 0.0
+                if bad = 0 then 0 else 1
