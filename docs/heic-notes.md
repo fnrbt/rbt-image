@@ -22,7 +22,7 @@ Verification (libheif 1.20.2 + libde265 1.0.16, `tests/.cache/ref/heic/refheic`)
 * `tools/conformance.sh`: the 3 files libheif cannot decode fail with an error for us too, the other 41 have **RGBA identical to libheif
   (tolerance 0)** with the SIMD and with the scalar paths. `soundboard.heic` (not in the corpus) is identical as well.
 * `tools/fable-gate.sh`: the Fable-compiled library decodes the small corpus files to the same pixels as .NET.
-* `tools/fuzz.sh 150000 heic` (seed 1): no crash, hang or over-allocation. The first run found three inputs where a corrupt CABAC initial offset
+* `tools/fuzz.sh` on HEIC: 150,000 runs (seed 1) and, on the final code, 120,000 runs (seed 7): no crash, hang or over-allocation. The first run found three inputs where a corrupt CABAC initial offset
   (>= the range) let the decoder state run away into out-of-range indices; they are fixed (the offset is rejected) and kept in `tests/regressions/heic`.
 
 libheif behaviour that the output reproduces (found by fitting its output on lossless sweeps, see `HeicPixels.fs`):
