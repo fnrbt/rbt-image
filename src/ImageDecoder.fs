@@ -28,15 +28,21 @@ type ImageDecoder =
              && (byteAt 4 <> 0uy || byteAt 5 <> 0uy) then
             if byteAt 2 = 1uy then ImageFormat.Ico else ImageFormat.Cur
         elif at 4 "ftyp" then
-            // ISOBMFF: AVIF when the major or a compatible brand is avif/avis.
+            // ISOBMFF: AVIF when the major or a compatible brand is avif/avis, else HEIC for the
+            // HEIF brands (mif1 and msf1 are shared with AVIF, so AVIF wins).
             let boxSize = (int (byteAt 0) <<< 24) ||| (int (byteAt 1) <<< 16) ||| (int (byteAt 2) <<< 8) ||| int (byteAt 3)
             let fin = min n (if boxSize >= 16 then boxSize else n)
-            let mutable found = false
+            let mutable avif = false
+            let mutable heic = false
             let mutable off = 8
-            while not found && off + 4 <= fin && off <= 128 do
-                if off <> 12 && (at off "avif" || at off "avis") then found <- true
+            while not avif && off + 4 <= fin && off <= 128 do
+                if off <> 12 then
+                    if at off "avif" || at off "avis" then avif <- true
+                    elif at off "heic" || at off "heix" || at off "heim" || at off "heis" || at off "hevc"
+                         || at off "hevx" || at off "hevm" || at off "hevs" || at off "mif1" || at off "msf1" then
+                        heic <- true
                 off <- off + 4
-            if found then ImageFormat.Avif else ImageFormat.Unknown
+            if avif then ImageFormat.Avif elif heic then ImageFormat.Heic else ImageFormat.Unknown
         else ImageFormat.Unknown
 
     static member DetectFormat(data: byte[]) : ImageFormat =
@@ -52,6 +58,7 @@ type ImageDecoder =
             | ImageFormat.Bmp -> Bmp.probe data
             | ImageFormat.Ico | ImageFormat.Cur -> Ico.probe data
             | ImageFormat.WebP -> WebP.probe data
+            | ImageFormat.Heic -> Heic.probe data
             | f -> fail (UnsupportedFormat f)
         Codec.run run
 
@@ -68,6 +75,7 @@ type ImageDecoder =
                 | ImageFormat.Bmp -> Bmp.probe data, Bmp.decode data ctx
                 | ImageFormat.Ico | ImageFormat.Cur -> Ico.probe data, Ico.decode data ctx
                 | ImageFormat.WebP -> WebP.probe data, WebP.decode data ctx
+                | ImageFormat.Heic -> Heic.probe data, Heic.decode data ctx
                 | f -> fail (UnsupportedFormat f)
             if List.isEmpty raw.Frames then fail Truncated
             let orientation = if options.ApplyOrientation then raw.Orientation else 1

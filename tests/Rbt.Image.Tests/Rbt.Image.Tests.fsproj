@@ -16,6 +16,7 @@
     <Compile Include="Bench.fs" />
     <Compile Include="JpegChecks.fs" />
     <Compile Include="CodecTests.fs" />
+    <Compile Include="Heic.fs" />
     <EmbeddedResource Include="icc-profiles.json" LogicalName="icc-profiles.json" />
     <Compile Include="Program.fs" />
   </ItemGroup>

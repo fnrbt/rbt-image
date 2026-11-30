@@ -20,6 +20,8 @@ let private usage () =
     eprintfn "  bench [--scalar-too] <dir>...               decode time per MP vs the native reference"
     eprintfn "  codec-test                                  unit tests of Inflate, Lzw and Predictors"
     eprintfn "  icc-test                                    ICC transforms against LittleCMS reference samples"
+    eprintfn "  heic-info <file>... [--summary]             dump HEIC container, HEVC parameter sets and slice headers"
+    eprintfn "  heic-test                                   HEIC container and parameter set tests; Probe against libheif"
     eprintfn "  resample-test                               focused area-filter tests"
     2
 
@@ -40,6 +42,13 @@ let main argv =
     | "codec-test" :: _ -> CodecTests.run ()
     | "icc-test" :: _ -> CodecTests.runIcc ()
     | "resample-test" :: _ -> CodecTests.runResample ()
+    | "heic-info" :: files ->
+        let files = files |> List.filter (fun a -> not (a.StartsWith "--"))
+        if flag "--summary" then
+            for f in files do printfn "%s" (Heic.summary f)
+            0
+        else files |> List.map Heic.info |> List.fold max 0
+    | "heic-test" :: _ -> Heic.test (repoRoot ())
     | "bench" :: rest ->
         let dirs = rest |> List.filter (fun a -> not (a.StartsWith "--"))
         Bench.run (repoRoot ()) dirs (flag "--scalar-too")

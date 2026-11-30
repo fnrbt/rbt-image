@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Fuzz pass: for each format, run iterations in chunks (each a separate process bounded by
 # a time limit, so a hang only loses its chunk), resuming from tests/.cache/fuzz/<f>.state.
-#   tools/fuzz.sh <iterations per format> [formats...]   (default: all six formats)
+#   tools/fuzz.sh <iterations per format> [formats...]   (default: all seven formats)
 # Set HEAVY to a wrapper (e.g. "~/Dev/browser/tools/heavy.sh -t 1800 -m 4").
 # Exit 0 when no format reported a crash, hang or allocation beyond its budget.
 set -uo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
 total=${1:?iterations}; shift
-formats=${*:-png jpeg gif bmp ico webp}
+formats=${*:-png jpeg gif bmp ico webp heic}
 seed=${FUZZ_SEED:-1}
 chunk=${FUZZ_CHUNK:-5000}
 out=$repo/tests/.cache/fuzz

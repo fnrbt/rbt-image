@@ -1,0 +1,380 @@
+/// HEIC (HEIF with HEVC coded images, what iPhones write): resolves the primary item of a HEIF
+/// file to its coded image or grid of tiles, reads the HEVC parameter sets, and reports the
+/// display geometry. `probe` is header-only. `decode` checks the file as far as the syntax goes
+/// (container, parameter sets, slice headers) and then reports that HEVC pixel decoding is not
+/// implemented yet.
+module Rbt.Image.Formats.Heic
+
+open Rbt.Image
+open Rbt.Image.Codecs
+
+/// A transformative property of the primary item, in the order the file applies them.
+type Transform =
+    /// Crop to the rectangle (x, y, width, height) of the image as it is at that point.
+    | Crop of x: int * y: int * width: int * height: int
+    /// Rotate anticlockwise by this many quarter turns (1..3).
+    | Rotate of int
+    /// imir axis as libheif (and so the files in the wild) read it: 0 flips top and bottom, 1 flips left and right.
+    | Mirror of axis: int
+
+/// Parameter sets by id, as collected from hvcC and in-band NAL units (later ones replace earlier).
+type ParameterSets =
+    { Vps: Map<int, Hevc.Vps>
+      Sps: Map<int, Hevc.Sps>
+      Pps: Map<int, Hevc.Pps> }
+
+/// One HEVC coded image: a primary item of type hvc1 or one tile of a grid.
+type CodedImage =
+    { ItemId: int
+      Config: Hevc.HvcConfig
+      /// The item data (a length-prefixed NAL unit sequence).
+      Data: Heif.Slice
+      /// The VCL NAL units of the data (slice segments), then any others, in file order.
+      Nals: NalUnit list
+      ParameterSets: ParameterSets
+      /// The SPS and PPS the first slice refers to.
+      Sps: Hevc.Sps
+      Pps: Hevc.Pps
+      /// Header of every slice segment NAL unit, in order.
+      Slices: Hevc.SliceHeader list }
+
+type PrimaryKind =
+    /// An item of type hvc1.
+    | Single of itemId: int
+    /// A grid item: descriptor and tile item ids in row-major order.
+    | TiledGrid of Heif.Grid * tiles: int list
+    /// Anything else (iovl, iden, av01, jpeg...): the type name.
+    | OtherKind of string
+
+type HeicInfo =
+    { File: Heif.Heif
+      PrimaryId: int
+      Kind: PrimaryKind
+      /// Size of the coded image (the grid's output size) before the transformative properties.
+      CodedWidth: int
+      CodedHeight: int
+      Transforms: Transform list
+      /// Size after clap and irot (what the viewer shows).
+      DisplayWidth: int
+      DisplayHeight: int
+      /// The EXIF orientation (1..8) equal to the net rotation and mirroring of the transforms.
+      Orientation: int
+      /// The auxiliary alpha item of the primary item.
+      AlphaItem: int option
+      /// The alpha plane is premultiplied (the primary item has a 'prem' reference to it).
+      AlphaPremultiplied: bool
+      Colour: Heif.Colour list
+      /// The SPS of the first coded image, parsed from its hvcC (None for OtherKind).
+      Sps: Hevc.Sps option
+      Config: Hevc.HvcConfig option }
+
+// ---------------------------------------------------------------------------------
+// Brands.
+
+let private heicBrands = [ "heic"; "heix"; "heim"; "heis"; "hevc"; "hevx"; "hevm"; "hevs"; "mif1"; "msf1" ]
+
+/// True for the ftyp brands that mark a HEIC file.
+let isHeicBrand (brand: string) = List.contains brand heicBrands
+
+// ---------------------------------------------------------------------------------
+// Geometry.
+
+/// The clean aperture rectangle inside a width x height image (ISO/IEC 14496-12 12.1.4).
+let cropRect (c: Heif.CleanAperture) (width: int) (height: int) : Transform =
+    // As libheif: left = trunc(pcx - (w-1)/2), top = round(pcy - (h-1)/2), the last column and row
+    // are rounded and the size follows from them.
+    let w = float c.WidthN / float c.WidthD
+    let h = float c.HeightN / float c.HeightD
+    let pcx = float c.HorizOffN / float c.HorizOffD + float (width - 1) / 2.0
+    let pcy = float c.VertOffN / float c.VertOffD + float (height - 1) / 2.0
+    let left = int (pcx - (w - 1.0) / 2.0)
+    let top = int (floor (pcy - (h - 1.0) / 2.0 + 0.5))
+    let right = int (floor (w - 1.0 + float left + 0.5))
+    let bottom = int (floor (h - 1.0 + float top + 0.5))
+    if left < 0 || top < 0 || right < left || bottom < top || right >= width || bottom >= height then
+        invalid "heic: clap outside the image"
+    Crop(left, top, right - left + 1, bottom - top + 1)
+
+/// EXIF orientation equal to the rotations and mirrors in order. Each is a 2x2 matrix on
+/// coordinates with y down; the result is matched to the eight orientations.
+let orientationOf (transforms: Transform list) : int =
+    let mul (a, b, c, d) (e, f, g, h) = (e * a + f * c, e * b + f * d, g * a + h * c, g * b + h * d)
+    let mutable m = (1, 0, 0, 1)
+    for t in transforms do
+        match t with
+        | Rotate 1 -> m <- mul m (0, 1, -1, 0)
+        | Rotate 2 -> m <- mul m (-1, 0, 0, -1)
+        | Rotate 3 -> m <- mul m (0, -1, 1, 0)
+        | Mirror 0 -> m <- mul m (1, 0, 0, -1)
+        | Mirror _ -> m <- mul m (-1, 0, 0, 1)
+        | _ -> ()
+    match m with
+    | (1, 0, 0, 1) -> 1
+    | (-1, 0, 0, 1) -> 2
+    | (-1, 0, 0, -1) -> 3
+    | (1, 0, 0, -1) -> 4
+    | (0, 1, 1, 0) -> 5
+    | (0, -1, 1, 0) -> 6
+    | (0, -1, -1, 0) -> 7
+    | _ -> 8
+
+// ---------------------------------------------------------------------------------
+// Parameter sets and coded images.
+
+let emptyParameterSets = { Vps = Map.empty; Sps = Map.empty; Pps = Map.empty }
+
+/// Add a parameter set NAL unit (types VPS, SPS, PPS in layer 0; others are ignored).
+let private addParameterSet (ctx: DecodeContext) (data: byte[]) (sets: ParameterSets) (n: NalUnit) : ParameterSets =
+    if n.LayerId <> 0 then sets
+    else
+        match n.Type with
+        | Nal.Vps ->
+            let v = Hevc.parseVps (Nal.unescape ctx data n.PayloadStart n.End).Data
+            { sets with Vps = sets.Vps.Add(v.Id, v) }
+        | Nal.Sps ->
+            let s = Hevc.parseSps (Nal.unescape ctx data n.PayloadStart n.End).Data
+            { sets with Sps = sets.Sps.Add(s.Id, s) }
+        | Nal.Pps ->
+            let p = Hevc.parsePps (Nal.unescape ctx data n.PayloadStart n.End).Data
+            { sets with Pps = sets.Pps.Add(p.Id, p) }
+        | _ -> sets
+
+/// Parameter sets of an hvcC record.
+let parameterSetsOf (ctx: DecodeContext) (data: byte[]) (config: Hevc.HvcConfig) : ParameterSets =
+    let mutable sets = emptyParameterSets
+    for (_, _, nals) in config.Arrays do
+        for n in nals do
+            sets <- addParameterSet ctx data sets n
+    sets
+
+let private hvcCOf (h: Heif.Heif) (id: int) : Hevc.HvcConfig =
+    match Heif.propertiesOf h id |> List.tryPick (fun (p, _) -> match p with Heif.HvcC c -> Some c | _ -> None) with
+    | Some c -> c
+    | None -> invalid (sprintf "heic: item %d has no hvcC property" id)
+
+let private ispeOf (h: Heif.Heif) (id: int) : (int * int) option =
+    Heif.propertiesOf h id |> List.tryPick (fun (p, _) -> match p with Heif.Ispe(w, hh) -> Some(w, hh) | _ -> None)
+
+/// The SPS an hvcC record holds (the first one of the base layer).
+let private spsOfConfig (ctx: DecodeContext) (data: byte[]) (config: Hevc.HvcConfig) : Hevc.Sps option =
+    let sets = parameterSetsOf ctx data config
+    if sets.Sps.IsEmpty then None else Some (sets.Sps |> Seq.head).Value
+
+/// Read a coded image completely as far as syntax goes: item data split into NAL units, parameter
+/// sets (hvcC and in-band) and the header of each slice segment.
+let loadCodedImage (ctx: DecodeContext) (data: byte[]) (h: Heif.Heif) (itemId: int) : CodedImage =
+    let it = Heif.item h itemId
+    if it.Type <> "hvc1" && it.Type <> "hev1" then unsupported (sprintf "heic: item type '%s'" it.Type)
+    if it.ProtectionIndex <> 0 then unsupported "heic: protected item"
+    match Heif.unknownEssential h itemId with
+    | [] -> ()
+    | t :: _ -> unsupported (sprintf "heic: essential property '%s'" t)
+    let config = hvcCOf h itemId
+    let slice = Heif.itemData ctx data h itemId
+    let nals = Nal.splitLengthPrefixed slice.Data slice.Start slice.End config.LengthSize
+    let mutable sets = parameterSetsOf ctx data config
+    // Parameter sets in the item data (in-band) come before the slices that use them.
+    let mutable prev = None
+    let slices = ResizeArray<Hevc.SliceHeader>()
+    let vcl = ResizeArray<NalUnit>()
+    let other = ResizeArray<NalUnit>()
+    for n in nals do
+        if n.LayerId <> 0 then ()
+        elif Nal.isSlice n.Type then
+            vcl.Add n
+            let rbsp = (Nal.unescape ctx slice.Data n.PayloadStart n.End).Data
+            let known = sets
+            let ppsOf id =
+                match known.Pps.TryFind id with
+                | Some p -> p
+                | None -> invalid (sprintf "heic: slice refers to missing PPS %d" id)
+            let spsOf (p: Hevc.Pps) =
+                match known.Sps.TryFind p.SpsId with
+                | Some s -> s
+                | None -> invalid (sprintf "heic: PPS refers to missing SPS %d" p.SpsId)
+            let hdr = Hevc.parseSliceHeader rbsp n.Type spsOf ppsOf prev
+            ctx.Release(int64 rbsp.Length)
+            prev <- Some hdr
+            slices.Add hdr
+        else
+            other.Add n
+            sets <- addParameterSet ctx slice.Data sets n
+    if slices.Count = 0 then invalid "heic: no slice in the item data"
+    if not slices.[0].FirstSliceSegmentInPic then invalid "heic: the first slice segment is not first_slice_segment_in_pic"
+    let pps = sets.Pps.[slices.[0].PpsId]
+    let sps = sets.Sps.[pps.SpsId]
+    { ItemId = itemId; Config = config; Data = slice; Nals = List.ofSeq vcl @ List.ofSeq other
+      ParameterSets = sets; Sps = sps; Pps = pps; Slices = List.ofSeq slices }
+
+// ---------------------------------------------------------------------------------
+// The file.
+
+let private checkTileAgainst (first: Hevc.Sps) (s: Hevc.Sps) =
+    if s.Width <> first.Width || s.Height <> first.Height || s.ChromaFormatIdc <> first.ChromaFormatIdc
+       || s.BitDepthLuma <> first.BitDepthLuma || s.BitDepthChroma <> first.BitDepthChroma then
+        invalid "heic: the tiles of a grid differ in format"
+
+/// Clap, irot and imir of an item, in association order.
+let private transformsOf (h: Heif.Heif) (id: int) (width: int) (height: int) : Transform list * int * int =
+    let mutable w = width
+    let mutable hh = height
+    let acc = ResizeArray<Transform>()
+    for (p, _) in Heif.propertiesOf h id do
+        match p with
+        | Heif.Clap c ->
+            let crop = cropRect c w hh
+            (match crop with
+             | Crop(_, _, cw, ch) ->
+                w <- cw
+                hh <- ch
+             | _ -> ())
+            acc.Add crop
+        | Heif.Irot a when a <> 0 ->
+            acc.Add(Rotate a)
+            if a &&& 1 = 1 then
+                let t = w
+                w <- hh
+                hh <- t
+        | Heif.Imir axis -> acc.Add(Mirror axis)
+        | _ -> ()
+    List.ofSeq acc, w, hh
+
+let private checkEssential (h: Heif.Heif) (id: int) =
+    match Heif.unknownEssential h id with
+    | [] -> ()
+    | t :: _ -> unsupported (sprintf "heic: essential property '%s'" t)
+
+/// What an item is, before and after its own transformations: the kind of its pixel source, the
+/// coded size, the transformations of the chain (innermost first), and the size after them.
+/// Identity items (iden) pass their single dimg input through, so the chain can be several items long.
+let rec private resolve (ctx: DecodeContext) (data: byte[]) (h: Heif.Heif) (id: int) (depth: int)
+        : PrimaryKind * int * int * Hevc.HvcConfig option * Hevc.Sps option * Transform list =
+    if depth > 8 then invalid "heic: chain of derived images too deep"
+    let it = Heif.item h id
+    if it.ProtectionIndex <> 0 then unsupported "heic: protected item"
+    checkEssential h id
+    match it.Type with
+    | "hvc1" | "hev1" ->
+        let config = hvcCOf h id
+        let sps = spsOfConfig ctx data config
+        let w, hh =
+            match ispeOf h id, sps with
+            | Some(w, hh), Some s ->
+                if w <> s.CroppedWidth || hh <> s.CroppedHeight then
+                    invalid (sprintf "heic: ispe %dx%d does not match the SPS %dx%d" w hh s.CroppedWidth s.CroppedHeight)
+                w, hh
+            | Some(w, hh), None -> w, hh
+            | None, Some s -> s.CroppedWidth, s.CroppedHeight
+            | None, None -> invalid "heic: no ispe property and no SPS in hvcC"
+        let ts, _, _ = transformsOf h id w hh
+        Single id, w, hh, Some config, sps, ts
+    | "grid" ->
+        let grid = Heif.parseGrid (Heif.itemData ctx data h id)
+        let tiles = Heif.referencesOf h "dimg" id
+        if tiles.Length <> grid.Rows * grid.Columns then
+            invalid (sprintf "heic: grid of %dx%d tiles lists %d" grid.Columns grid.Rows tiles.Length)
+        let mutable firstSps = None
+        let mutable firstConfig = None
+        let mutable tileW = 0
+        let mutable tileH = 0
+        for t in tiles do
+            let it = Heif.item h t
+            if it.Type <> "hvc1" && it.Type <> "hev1" then unsupported (sprintf "heic: grid tile of type '%s'" it.Type)
+            let config = hvcCOf h t
+            let sps = spsOfConfig ctx data config
+            let tw, th =
+                match ispeOf h t, sps with
+                | Some(w, hh), _ -> w, hh
+                | None, Some s -> s.CroppedWidth, s.CroppedHeight
+                | None, None -> invalid "heic: grid tile without ispe or SPS"
+            (match sps with
+             | Some s ->
+                if tw <> s.CroppedWidth || th <> s.CroppedHeight then invalid "heic: tile ispe does not match its SPS"
+                (match firstSps with
+                 | None -> firstSps <- Some s
+                 | Some f -> checkTileAgainst f s)
+             | None -> ())
+            if firstConfig.IsNone then
+                firstConfig <- Some config
+                tileW <- tw
+                tileH <- th
+            elif tw <> tileW || th <> tileH then invalid "heic: grid tiles differ in size"
+        if int64 grid.OutputWidth > int64 grid.Columns * int64 tileW || int64 grid.OutputHeight > int64 grid.Rows * int64 tileH then
+            invalid "heic: grid output is larger than its tiles"
+        let ts, _, _ = transformsOf h id grid.OutputWidth grid.OutputHeight
+        TiledGrid(grid, tiles), grid.OutputWidth, grid.OutputHeight, firstConfig, firstSps, ts
+    | "iden" ->
+        match Heif.referencesOf h "dimg" id with
+        | [ source ] ->
+            let kind, w, hh, config, sps, inner = resolve ctx data h source (depth + 1)
+            // The source's own transformations come first, then this item's.
+            let _, iw, ih = transformsOf h source w hh
+            let own, _, _ = transformsOf h id iw ih
+            kind, w, hh, config, sps, inner @ own
+        | _ -> invalid "heic: an identity item needs exactly one input"
+    | other ->
+        let w, hh =
+            match ispeOf h id with
+            | Some(w, hh) -> w, hh
+            | None -> invalid "heic: no ispe property"
+        let ts, _, _ = transformsOf h id w hh
+        OtherKind other, w, hh, None, None, ts
+
+/// Analyse the container of a HEIC file: the primary item, its geometry and alpha.
+let analyze (data: byte[]) : HeicInfo =
+    let ctx = DecodeContext()
+    let h = Heif.parse data
+    if h.HandlerType <> "pict" then unsupported (sprintf "heic: meta handler '%s'" h.HandlerType)
+    let kind, codedW, codedH, config, sps, transforms = resolve ctx data h h.PrimaryItem 0
+    if codedW <= 0 || codedH <= 0 then invalid "heic: empty image"
+    // Display size: the transformations in order (crops are validated against the size at that point).
+    let mutable w = codedW
+    let mutable hh = codedH
+    for t in transforms do
+        match t with
+        | Crop(_, _, cw, ch) ->
+            w <- cw
+            hh <- ch
+        | Rotate a when a &&& 1 = 1 ->
+            let x = w
+            w <- hh
+            hh <- x
+        | _ -> ()
+    let primary = h.PrimaryItem
+    let alpha =
+        Heif.referencedBy h "auxl" primary
+        |> List.tryFind (fun id ->
+            Heif.propertiesOf h id
+            |> List.exists (fun (p, _) ->
+                match p with
+                | Heif.AuxC urn -> urn.Contains "alpha" || urn.EndsWith ":auxid:1"
+                | _ -> false))
+    let premultiplied =
+        match alpha with
+        | Some a -> Heif.referencesOf h "prem" primary |> List.contains a
+        | None -> false
+    let colours = [ for (p, _) in Heif.propertiesOf h primary do match p with Heif.Colr c -> yield c | _ -> () ]
+    { File = h; PrimaryId = primary; Kind = kind; CodedWidth = codedW; CodedHeight = codedH
+      Transforms = transforms; DisplayWidth = w; DisplayHeight = hh; Orientation = orientationOf transforms
+      AlphaItem = alpha; AlphaPremultiplied = premultiplied; Colour = colours; Sps = sps; Config = config }
+
+/// Header only: format, display size, alpha.
+let probe (data: byte[]) : ImageInfo =
+    let a = analyze data
+    // Rotation and mirroring are reported as the orientation; the size is the display size.
+    { Format = ImageFormat.Heic; Width = a.DisplayWidth; Height = a.DisplayHeight; FrameCount = 1
+      HasAlpha = a.AlphaItem.IsSome; Orientation = a.Orientation }
+
+/// Check the file's syntax down to the slice headers, then report that the HEVC pixel decoder
+/// is not implemented (UnsupportedFormat Heic). Damaged files fail with their own error first.
+let decode (data: byte[]) (ctx: DecodeContext) : RawImage =
+    let a = analyze data
+    ctx.CheckDimensions(a.CodedWidth, a.CodedHeight)
+    match a.Kind with
+    | Single id -> loadCodedImage ctx data a.File id |> ignore
+    | TiledGrid(_, tiles) ->
+        // Every tile's data is read, as a decoder will.
+        for t in tiles do
+            loadCodedImage ctx data a.File t |> ignore
+    | OtherKind t -> unsupported (sprintf "heic: primary item of type '%s'" t)
+    fail (UnsupportedFormat ImageFormat.Heic)

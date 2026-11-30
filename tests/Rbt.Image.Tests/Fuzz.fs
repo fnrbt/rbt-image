@@ -33,6 +33,7 @@ let private extensionsOf (format: string) =
     | "bmp" -> [ ".bmp"; ".dib" ]
     | "ico" -> [ ".ico"; ".cur" ]
     | "webp" -> [ ".webp" ]
+    | "heic" -> [ ".heic"; ".heif"; ".hif" ]
     | f -> failwithf "unknown format %s" f
 
 let seeds (repo: string) (format: string) (maxSize: int) =

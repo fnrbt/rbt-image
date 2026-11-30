@@ -43,6 +43,15 @@ let hashPixels (frames: Frame[]) =
             b <- (b + a) % 1000003
     sprintf "%08x%08x" a b
 
+let errorKind (e: DecodeError) =
+    match e with
+    | UnsupportedFormat _ -> "UnsupportedFormat"
+    | UnsupportedFeature _ -> "UnsupportedFeature"
+    | InvalidData _ -> "InvalidData"
+    | Truncated -> "Truncated"
+    | LimitExceeded _ -> "LimitExceeded"
+    | InternalError m -> "InternalError:" + m
+
 let options = { DecodeOptions.Default with Animate = true; ApplyOrientation = false; Premultiply = false }
 
 let run (listFile: string) =
@@ -60,15 +69,12 @@ let run (listFile: string) =
                 let b = img.Frames.[0].Bitmap
                 printfn "%s %A ok %d %d %d %b %s" path fmt b.Width b.Height img.Frames.Length img.IsPartial (hashPixels img.Frames)
             | Error e ->
-                let kind =
-                    match e with
-                    | UnsupportedFormat _ -> "UnsupportedFormat"
-                    | UnsupportedFeature _ -> "UnsupportedFeature"
-                    | InvalidData _ -> "InvalidData"
-                    | Truncated -> "Truncated"
-                    | LimitExceeded _ -> "LimitExceeded"
-                    | InternalError m -> "InternalError:" + m
-                printfn "%s %A error %s" path fmt kind
+                printfn "%s %A error %s" path fmt (errorKind e)
+            // HEIC has no pixel decoder yet: its probe (container and parameter sets) is what is compared.
+            if fmt = ImageFormat.Heic then
+                match ImageDecoder.Probe data with
+                | Ok i -> printfn "%s Heic probe %d %d %b %d" path i.Width i.Height i.HasAlpha i.Orientation
+                | Error e -> printfn "%s Heic probe error %s" path (errorKind e)
     eprintfn "decode time %.0f ms" total
 
 #if FABLE_COMPILER

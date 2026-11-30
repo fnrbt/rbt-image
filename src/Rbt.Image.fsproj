@@ -3,7 +3,7 @@
     <TargetFrameworks>netstandard2.0;net10.0</TargetFrameworks>
     <PackageId>Rbt.Image</PackageId>
     <RootNamespace>Rbt.Image</RootNamespace>
-    <Description>Memory-safe image decoding in F# (.NET and Fable): PNG/APNG, JPEG, GIF, BMP, ICO/CUR and WebP to BGRA pixels, with the codec building blocks (inflate, LZW, predictors, Huffman, colour conversion, resampling) as public modules.</Description>
+    <Description>Memory-safe image decoding in F# (.NET and Fable): PNG/APNG, JPEG, GIF, BMP, ICO/CUR and WebP to BGRA pixels, plus HEIC container and HEVC parameter set parsing, with the codec building blocks (inflate, LZW, predictors, Huffman, colour conversion, resampling) as public modules.</Description>
     <Authors>Rbt</Authors>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <NoWarn>$(NoWarn);FS3370;FS1182</NoWarn>
@@ -24,6 +24,7 @@
     <Compile Include="Codecs/Inflate.fs" />
     <Compile Include="Codecs/Lzw.fs" />
     <Compile Include="Codecs/Predictors.fs" />
+    <Compile Include="Codecs/Rbsp.fs" />
     <Compile Include="Formats/Png.fs" />
     <Compile Include="Formats/Gif.fs" />
     <Compile Include="Formats/Bmp.fs" />
@@ -33,6 +34,9 @@
     <Compile Include="Formats/Vp8.fs" />
     <Compile Include="Formats/WebP.fs" />
     <Compile Include="Formats/Ico.fs" />
+    <Compile Include="Formats/Hevc.fs" />
+    <Compile Include="Formats/Heif.fs" />
+    <Compile Include="Formats/Heic.fs" />
     <Compile Include="ImageDecoder.fs" />
   </ItemGroup>
   <!-- Fable compiles its dependencies from F# source: ship the sources under fable/
