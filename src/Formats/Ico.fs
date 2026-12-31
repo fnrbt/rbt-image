@@ -32,12 +32,16 @@ let private isPngAt (data: byte[]) (pos: int) =
             if data.[pos + i] <> pngSignature.[i] then ok <- false
         ok)
 
+[<Literal>]
+let private MaxEntries = 256
+
 /// Read the directory. Entries whose data lies outside the file are left out.
+/// Caps directory entries at MaxEntries and deduplicates identical (Offset, Length) payloads.
 let entries (data: byte[]) : IcoEntry[] =
     if data.Length < 6 then truncated ()
     let typ = Bytes.u16le data 2
     if Bytes.u16le data 0 <> 0 || (typ <> 1 && typ <> 2) then invalid "ico: bad header"
-    let count = Bytes.u16le data 4
+    let count = min MaxEntries (Bytes.u16le data 4)
     let result = ResizeArray<IcoEntry>()
     for i in 0 .. count - 1 do
         let e = 6 + 16 * i
@@ -50,29 +54,34 @@ let entries (data: byte[]) : IcoEntry[] =
             if offset < uint32 data.Length && offset >= 6u then
                 let o = int offset
                 let len = int (min (uint32 (data.Length - o)) (if size = 0u then uint32 (data.Length - o) else size))
-                let fallbackW = if dw = 0 then 256 else dw
-                let fallbackH = if dh = 0 then 256 else dh
-                if isPngAt data o then
-                    let w, h, bits =
-                        if o + 33 <= data.Length then
-                            let w = Bytes.u32be data (o + 16)
-                            let h = Bytes.u32be data (o + 20)
-                            let depth = int data.[o + 24]
-                            let channels = match int data.[o + 25] with | 2 -> 3 | 4 -> 2 | 6 -> 4 | _ -> 1
-                            (if w > 0u && w < 0x10000u then int w else fallbackW),
-                            (if h > 0u && h < 0x10000u then int h else fallbackH),
-                            (if data.[o + 25] = 3uy then depth else min 32 (depth * channels))
-                        else fallbackW, fallbackH, dirBits
-                    result.Add { Index = i; Width = w; Height = h; BitCount = bits; IsPng = true; Offset = o; Length = len }
-                else
-                    let parsed =
-                        try Some (Bmp.parseDibHeader data o)
-                        with DecodeFailure _ -> None
-                    match parsed with
-                    | Some hd when hd.Width > 0 && hd.Width < 0x10000 && hd.Height > 0 ->
-                        result.Add { Index = i; Width = hd.Width; Height = max 1 (hd.Height / 2); BitCount = hd.BitCount
-                                     IsPng = false; Offset = o; Length = len }
-                    | _ -> ()
+                let mutable dup = false
+                for j in 0 .. result.Count - 1 do
+                    let prev = result.[j]
+                    if prev.Offset = o && prev.Length = len then dup <- true
+                if not dup then
+                    let fallbackW = if dw = 0 then 256 else dw
+                    let fallbackH = if dh = 0 then 256 else dh
+                    if isPngAt data o then
+                        let w, h, bits =
+                            if o + 33 <= data.Length then
+                                let w = Bytes.u32be data (o + 16)
+                                let h = Bytes.u32be data (o + 20)
+                                let depth = int data.[o + 24]
+                                let channels = match int data.[o + 25] with | 2 -> 3 | 4 -> 2 | 6 -> 4 | _ -> 1
+                                (if w > 0u && w < 0x10000u then int w else fallbackW),
+                                (if h > 0u && h < 0x10000u then int h else fallbackH),
+                                (if data.[o + 25] = 3uy then depth else min 32 (depth * channels))
+                            else fallbackW, fallbackH, dirBits
+                        result.Add { Index = i; Width = w; Height = h; BitCount = bits; IsPng = true; Offset = o; Length = len }
+                    else
+                        let parsed =
+                            try Some (Bmp.parseDibHeader data o)
+                            with DecodeFailure _ -> None
+                        match parsed with
+                        | Some hd when hd.Width > 0 && hd.Width < 0x10000 && hd.Height > 0 ->
+                            result.Add { Index = i; Width = hd.Width; Height = max 1 (hd.Height / 2); BitCount = hd.BitCount
+                                         IsPng = false; Offset = o; Length = len }
+                        | _ -> ()
     result.ToArray()
 
 /// Order of preference: better first (bit depth breaks ties).

@@ -887,62 +887,74 @@ let private runScan (st: State) (s: Scratch) (scan: Scan) (pos: int) : int =
         | _ -> decodeAcRefine e c ((by * c.BlocksW + bx) * 64) scan.Ss scan.Se scan.Al
     let mutable restartsLeft = ri
     let rowDiv = if single then mcusX * c0.V else mcusX
-    for m in 0 .. total - 1 do
+    let mutable m = 0
+    let mutable stopScan = false
+    while m < total && not stopScan do
         if not insufficient && exhausted e then
             insufficient <- true
             lost <- true
-        if not insufficient then st.LastGood <- m / rowDiv
-        if ri > 0 then
-            if restartsLeft = 0 then
-                // End of a restart interval: find RSTn, resynchronising as libjpeg does
-                // (jdmarker.c jpeg_resync_to_restart).
-                let mutable mk = nextMarker e
-                let mutable decided = false
-                while not decided do
-                    if mk = 0xD0 + expected then
-                        consumeMarker e
-                        insufficient <- false
-                        decided <- true
-                    else
-                        lost <- true
-                        let action =
-                            if mk < 0xC0 then 2
-                            elif mk < 0xD0 || mk > 0xD7 then 3
-                            elif mk = 0xD0 + ((expected + 1) &&& 7) || mk = 0xD0 + ((expected + 2) &&& 7) then 3
-                            elif mk = 0xD0 + ((expected - 1) &&& 7) || mk = 0xD0 + ((expected - 2) &&& 7) then 2
-                            else 1
-                        if action = 1 then
+        if insufficient && (ri = 0 || (e.Marker >= 0xC0 && (e.Marker < 0xD0 || e.Marker > 0xD7))) then
+            stopScan <- true
+        else
+            if not insufficient then st.LastGood <- m / rowDiv
+            if ri > 0 then
+                if restartsLeft = 0 then
+                    // End of a restart interval: find RSTn, resynchronising as libjpeg does
+                    // (jdmarker.c jpeg_resync_to_restart).
+                    let mutable mk = nextMarker e
+                    let mutable decided = false
+                    while not decided do
+                        if mk = 0xD0 + expected then
                             consumeMarker e
                             insufficient <- false
                             decided <- true
-                        elif action = 2 then
-                            consumeMarker e
-                            mk <- nextMarker e
                         else
-                            // Leave the marker: the interval reads as empty (libjpeg keeps its
-                            // out-of-data flag as it was, so the first MCU decodes from the
-                            // zero bits fed at the marker).
-                            decided <- true
-                expected <- (expected + 1) &&& 7
-                for c in comps do
-                    c.Pred <- 0
-                e.EobRun <- 0
-                restartsLeft <- ri
-            restartsLeft <- restartsLeft - 1
-        if not insufficient then
-            if single then
-                block c0 (m % mcusX) (m / mcusX)
+                            lost <- true
+                            let action =
+                                if mk < 0xC0 then 2
+                                elif mk < 0xD0 || mk > 0xD7 then 3
+                                elif mk = 0xD0 + ((expected + 1) &&& 7) || mk = 0xD0 + ((expected + 2) &&& 7) then 3
+                                elif mk = 0xD0 + ((expected - 1) &&& 7) || mk = 0xD0 + ((expected - 2) &&& 7) then 2
+                                else 1
+                            if action = 1 then
+                                consumeMarker e
+                                insufficient <- false
+                                decided <- true
+                            elif action = 2 then
+                                consumeMarker e
+                                mk <- nextMarker e
+                            else
+                                // Leave the marker: the interval reads as empty (libjpeg keeps its
+                                // out-of-data flag as it was, so the first MCU decodes from the
+                                // zero bits fed at the marker).
+                                decided <- true
+                    expected <- (expected + 1) &&& 7
+                    for c in comps do
+                        c.Pred <- 0
+                    e.EobRun <- 0
+                    restartsLeft <- ri
+                restartsLeft <- restartsLeft - 1
+            if not insufficient then
+                if single then
+                    block c0 (m % mcusX) (m / mcusX)
+                else
+                    let mx = m % mcusX
+                    let my = m / mcusX
+                    for c in comps do
+                        for v in 0 .. c.V - 1 do
+                            for h in 0 .. c.H - 1 do
+                                block c (mx * c.H + h) (my * c.V + v)
+                if e.Bad then
+                    e.Bad <- false
+                    insufficient <- true
+                    lost <- true
+            if insufficient && (ri = 0 || (e.Marker >= 0xC0 && (e.Marker < 0xD0 || e.Marker > 0xD7))) then
+                stopScan <- true
+            elif insufficient && ri > 0 && restartsLeft > 0 then
+                m <- m + 1 + restartsLeft
+                restartsLeft <- 0
             else
-                let mx = m % mcusX
-                let my = m / mcusX
-                for c in comps do
-                    for v in 0 .. c.V - 1 do
-                        for h in 0 .. c.H - 1 do
-                            block c (mx * c.H + h) (my * c.V + v)
-            if e.Bad then
-                e.Bad <- false
-                insufficient <- true
-                lost <- true
+                m <- m + 1
     if not insufficient && exhausted e then lost <- true
     if lost then st.Partial <- true
     elif not st.Progressive then

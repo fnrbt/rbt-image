@@ -161,8 +161,8 @@ let private decodeRle (data: byte[]) (start: int) (fin: int) (w: int) (h: int) (
     let mutable fin' = false
     let mutable complete = false
     let inline put (v: int) =
-        if x < w && y < h then idx.[y * w + x] <- int16 v
-        x <- x + 1
+        if x >= 0 && x < w && y >= 0 && y < h then idx.[y * w + x] <- int16 v
+        if x < w then x <- x + 1
     while not fin' do
         if p + 2 > fin then fin' <- true
         else
@@ -183,8 +183,10 @@ let private decodeRle (data: byte[]) (start: int) (fin: int) (w: int) (h: int) (
                 | 2 ->
                     if p + 2 > fin then fin' <- true
                     else
-                        x <- x + int data.[p]
-                        y <- y + int data.[p + 1]
+                        let nx = int64 x + int64 data.[p]
+                        let ny = int64 y + int64 data.[p + 1]
+                        x <- if nx >= int64 w then w else int nx
+                        y <- if ny >= int64 h then h else int ny
                         p <- p + 2
                 | n ->
                     let bytes = if rle4 then (n + 1) / 2 else n
@@ -302,14 +304,16 @@ let decodeDib (ctx: DecodeContext) (data: byte[]) (h: DibHeader) (height: int) (
     if ico then
         // The AND mask: 1 = transparent. Used when the pixels carry no alpha.
         if not hasAlphaMask || allZero then
-            let maskStride = (w + 31) / 32 * 4
-            let maskPos = pixelPos + stride * height
-            for k in 0 .. height - 1 do
-                let s = maskPos + k * maskStride
-                if s + maskStride <= fileEnd then
-                    let d = rowOf k * w
-                    for x in 0 .. w - 1 do
-                        if (int data.[s + (x >>> 3)] >>> (7 - (x &&& 7))) &&& 1 = 1 then px.[d + x] <- 0u
+            let maskStride64 = (int64 w + 31L) / 32L * 4L
+            let maskPos64 = int64 pixelPos + stride64 * int64 height
+            if maskPos64 >= 0L && maskPos64 < int64 fileEnd then
+                for k in 0 .. height - 1 do
+                    let s64 = maskPos64 + int64 k * maskStride64
+                    if s64 >= 0L && s64 + maskStride64 <= int64 fileEnd then
+                        let s = int s64
+                        let d = rowOf k * w
+                        for x in 0 .. w - 1 do
+                            if (int data.[s + (x >>> 3)] >>> (7 - (x &&& 7))) &&& 1 = 1 then px.[d + x] <- 0u
     { Pixels = px; Width = w; Height = height
       HasAlpha = ico || (hasAlphaMask && not allZero) || partial
       AlphaAllZero = allZero
